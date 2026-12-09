@@ -1,9 +1,11 @@
 mkpkg
 pkginfo
-pkginfo*.mipsel
-upgrade*.bin
 xor
 conv
+*.mipsel
+upgrade*.bin
+zig-out/
+.zig-cache/
 .vscode*
 **/__pycache__
 .DS_Store

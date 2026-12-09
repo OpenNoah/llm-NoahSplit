@@ -1,23 +1,19 @@
-.PHONY: all
-all: mkpkg pkginfo xor conv pkginfo.mipsel pkginfo-static.mipsel
+ZIG ?= zig
+OPT ?= ReleaseSafe
 
-mkpkg: main.cpp np1000.cpp np890.cpp
-	g++ -std=c++17 -O3 -o $@ $^ -lz
+.PHONY: all mipsel test clean
 
-pkginfo: info.c
-	gcc -O3 -o $@ $^
+all:
+	$(ZIG) build -Doptimize=$(OPT)
+	cp -f zig-out/bin/mkpkg zig-out/bin/pkginfo zig-out/bin/xor zig-out/bin/conv .
+	cp -f zig-out/bin/mkpkg.mipsel zig-out/bin/pkginfo.mipsel zig-out/bin/xor.mipsel zig-out/bin/conv.mipsel .
 
-%: %.cpp
-	g++ -std=c++17 -O3 -o $@ $^
+mipsel:
+	$(ZIG) build
 
-MIPSEL_GCC ?= $(shell which mipsel-linux-gcc >/dev/null 2>&1 && echo mipsel-linux-gcc || echo mipsel-linux-gnu-gcc)
+test: all
+	tests/parity.sh
 
-pkginfo.mipsel: info.c
-	$(MIPSEL_GCC) -s --std=gnu99 -Os -o $@ $^ -fdata-sections -ffunction-sections -fno-omit-frame-pointer -Wl,--gc-sections
-
-pkginfo-static.mipsel: info.c
-	$(MIPSEL_GCC) -s --static --std=gnu99 -Os -o $@ $^ -fdata-sections -ffunction-sections -fno-omit-frame-pointer -Wl,--gc-sections
-
-.PHONY: clean
 clean:
-	rm -f mkpkg pkginfo pkginfo.mipsel pkginfo-static.mipsel
+	rm -f mkpkg pkginfo xor conv mkpkg.mipsel pkginfo.mipsel xor.mipsel conv.mipsel
+	$(ZIG) build clean

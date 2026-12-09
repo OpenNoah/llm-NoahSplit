@@ -1,0 +1,12 @@
+.{
+    .name = .noahsplit,
+    .version = "0.0.0",
+    .fingerprint = 0xc5d25be5a57ebe7f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
