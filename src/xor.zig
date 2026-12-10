@@ -52,8 +52,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     var err: common.Err = .{};
     extract(io, &err, in, out, pattern.?, offset, size) catch |e| switch (e) {
-        error.Fail => try common.eprint(io, "Error: {s}\n", .{err.slice()}),
-        else => try common.eprint(io, "Error: {t}\n", .{e}),
+        error.Fail => {
+            try common.eprint(io, "Error: {s}\n", .{err.slice()});
+            return 1;
+        },
+        else => {
+            try common.eprint(io, "Error: {t}\n", .{e});
+            return 1;
+        },
     };
     return 0;
 }

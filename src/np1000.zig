@@ -11,6 +11,7 @@
 //!   (segment index > 31).
 const std = @import("std");
 const common = @import("common.zig");
+const nimg = @import("nimg.zig");
 
 const Io = std.Io;
 const Err = common.Err;
@@ -335,6 +336,15 @@ pub fn extract(
         defer vfile.close(io);
         const vcrc = try crcFile(alloc, err, io, vfile, esize, efs, tag);
         if (vcrc != ecrc) return err.set("Checksum mismatch!", .{});
+
+        if (efs == FsNimg) {
+            // Device-equivalent NIMG verification: orgi_crc32 over the
+            // stored blocks (what write_qc checks against the flashed
+            // partition). Silent on success. See
+            // np6800p/upgrade-re/RESEARCH.md. Verified against the input
+            // file at the segment offset — same bytes just written.
+            _ = try nimg.verify(alloc, err, io, in_file, eoff, esize);
+        }
     }
     try cw.flush();
 }
@@ -367,6 +377,7 @@ const CreateCtx = struct {
     out_bin: []const u8,
     ow: *Io.Writer,
     pos: *u64,
+    template_mode: bool = false,
     first_append: bool = true,
 
     /// fappend(): flush the pending [pkg] config into header + data.
@@ -378,13 +389,30 @@ const CreateCtx = struct {
         ent.setOffset(self.header, @truncate(self.pos.*));
         ent.setVer(self.header, pc.ver);
         ent.setFstype(self.header, pc.fsty);
-        ent.setDev(self.header, pc.dev);
 
         const filename = try common.pathJoin(self.alloc, self.parent, pc.file);
         defer self.alloc.free(filename);
         const sbin = Io.Dir.cwd().openFile(self.io, filename, .{}) catch
             return self.err.set("Could not open input file {s}", .{filename});
         defer sbin.close(self.io);
+
+        if (self.template_mode) {
+            // Preserve the template's reserved dev bytes: the vendor stashes
+            // NIMG pos_array_len (dev+26) / orgi_crc32 (dev+30) and an
+            // unknown u32 (dev+34) there. Overlay the cfg dev string + NUL;
+            // for NIMG segments refresh the stash from the segment's actual
+            // header (content may have changed).
+            const field = self.header[ent.base() + 20 .. ent.base() + 64];
+            const n = @min(pc.dev.len, field.len - 1);
+            @memcpy(field[0..n], pc.dev[0..n]);
+            field[n] = 0;
+            if (pc.fsty == FsNimg) {
+                const h = try nimg.parseHeader(self.err, self.io, sbin, 0);
+                nimg.writeStash(field, h);
+            }
+        } else {
+            ent.setDev(self.header, pc.dev); // C++ parity: zero the tail
+        }
 
         const flen = try sbin.length(self.io);
         const ssize: u32 = @truncate(flen); // C++ uint32_t truncation
@@ -434,6 +462,7 @@ pub fn create(
     err: *Err,
     cfg_path: []const u8,
     out_bin: []const u8,
+    template_path: ?[]const u8,
 ) !void {
     const cwd = Io.Dir.cwd();
     const cfg_file = cwd.openFile(io, cfg_path, .{}) catch
@@ -446,7 +475,18 @@ pub fn create(
 
     const header = try alloc.alloc(u8, HEADER_SIZE);
     defer alloc.free(header);
-    @memset(header, 0);
+    if (template_path) |tp| {
+        // Start from the template's header (decoded) so vendor-reserved
+        // bytes survive; cfg fields are applied on top.
+        const tf = cwd.openFile(io, tp, .{}) catch
+            return err.set("Could not open input file {s}", .{tp});
+        defer tf.close(io);
+        const tn = try tf.readPositionalAll(io, header, 0);
+        if (tn != HEADER_SIZE) return err.set("Unexpected EOF from {s}", .{tp});
+        common.codec_swap(header); // stored encoded; work decoded
+    } else {
+        @memset(header, 0);
+    }
 
     const out_file = cwd.createFile(io, out_bin, .{}) catch
         return err.set("Could not open output file {s}", .{out_bin});
@@ -470,6 +510,7 @@ pub fn create(
         .out_bin = out_bin,
         .ow = ow,
         .pos = &pos,
+        .template_mode = template_path != null,
     };
 
     var op_header = true;

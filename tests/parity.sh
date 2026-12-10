@@ -23,7 +23,9 @@ FW=${1:-$HOME/qemu-virt/np6800p/upgrade-1.0.9.bin}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REF_DIR=${REF_DIR:-/tmp/ns-ref}
 ZIG_BIN=$ROOT/zig-out/bin
-WORK=$(mktemp -d /tmp/ns-parity.XXXXXX)
+# The suite needs ~21 GB of scratch (five 3.4 GB copies) — keep it on disk;
+# /tmp may be a small tmpfs. Override the base with PARITY_WORKDIR.
+WORK=$(mktemp -d "${PARITY_WORKDIR:-$HOME/.cache}/ns-parity.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 pass=0; fail=0
@@ -81,6 +83,17 @@ if cmp -s "$WORK/repack2/repacked2.bin" "$WORK/repack/repacked.bin"; then
     ok "repack: cfg fstype naming (nimg vs unknown15) is representationally identical"
 else
     bad "repack from zig cfg differs"
+fi
+
+# Zig-only --template: preserving the vendor's reserved header bytes must
+# reproduce the original upgrade.bin byte-for-byte
+mkdir -p "$WORK/repack-tmpl"
+( cd "$WORK/repack-tmpl" && "$ZIG_BIN/mkpkg" --create --template="$FW" "$WORK/ref/pkg.cfg" identical.bin 2> create.log )
+if cmp -s "$WORK/repack-tmpl/identical.bin" "$FW"; then
+    ok "repack --template: byte-identical to vendor upgrade.bin"
+else
+    bad "repack --template not byte-identical"
+    cmp "$WORK/repack-tmpl/identical.bin" "$FW" 2>&1 | head -3 || true
 fi
 
 # re-extract the repacked bin: stable round-trip (logs legitimately differ —

@@ -2,6 +2,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const np1000 = @import("np1000.zig");
+const nimg = @import("nimg.zig");
 
 test "crc32 known vector" {
     // Standard CRC-32 (IEEE) check value
@@ -76,4 +77,64 @@ test "tag ubifs leb sizes" {
     try std.testing.expectEqual(@as(u64, 252 * 1024), np1000.tagUbifsLebSize("np1500"));
     try std.testing.expectEqual(@as(u64, 504 * 1024), np1000.tagUbifsLebSize("np1501"));
     try std.testing.expectEqual(@as(u64, 252 * 1024), np1000.tagUbifsLebSize("np6800")); // default
+}
+
+test "nimg: vendor CRC vector (init 0, no xorout)" {
+    // Same table as zlib CRC-32 but different init/final: distinct from
+    // zlib.crc32("123456789") == 0xCBF43926. Verified empirically against
+    // seg06 orgi_crc32 of upgrade-1.0.9.bin (see upgrade-re/RESEARCH.md).
+    try std.testing.expectEqual(@as(u32, 0x2dfd2d88), common.np_crc32(0, "123456789"));
+}
+
+test "nimg: parse + verify synthetic image" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const block_len: u32 = 32768;
+    const pa_len: u32 = 4;
+    // blocks: 0 stored, 1 skip, 2 stored, 3 skip
+    const blockA = try alloc.alloc(u8, block_len);
+    defer alloc.free(blockA);
+    const blockB = try alloc.alloc(u8, block_len);
+    defer alloc.free(blockB);
+    @memset(blockA, 0x41);
+    @memset(blockB, 0x42);
+
+    // Place the NIMG at a non-zero base inside a larger file (extraction
+    // verifies segments at their package offset — base != 0 in practice).
+    const base: u64 = 4096;
+    var f = try tmp.dir.createFile(io, "t.img", .{ .read = true });
+    defer f.close(io);
+
+    var hdr = std.mem.zeroes([32]u8);
+    @memcpy(hdr[0..4], nimg.magic);
+    std.mem.writeInt(u32, hdr[4..8], block_len, .little);
+    std.mem.writeInt(u32, hdr[8..12], pa_len, .little);
+    std.mem.writeInt(u32, hdr[12..16], pa_len * block_len, .little);
+    const crc = common.np_crc32(common.np_crc32(0, blockA), blockB);
+    std.mem.writeInt(u32, hdr[16..20], crc, .little);
+    try f.writePositionalAll(io, &hdr, base);
+
+    var pa: [16]u8 = undefined;
+    std.mem.writeInt(u32, pa[0..4], 0, .little);
+    std.mem.writeInt(u32, pa[4..8], 0x80000001, .little);
+    std.mem.writeInt(u32, pa[8..12], 2, .little);
+    std.mem.writeInt(u32, pa[12..16], 0x80000003, .little);
+    try f.writePositionalAll(io, &pa, base + nimg.header_size);
+
+    try f.writePositionalAll(io, blockA, base + nimg.data_offset);
+    try f.writePositionalAll(io, blockB, base + nimg.data_offset + block_len);
+
+    const seg_size = nimg.data_offset + 2 * @as(u64, block_len);
+    var err: common.Err = .{};
+    const h = try nimg.verify(alloc, &err, io, f, base, seg_size);
+    try std.testing.expectEqual(block_len, h.block_len);
+    try std.testing.expectEqual(pa_len, h.pos_array_len);
+    try std.testing.expectEqual(crc, h.orgi_crc32);
+
+    // corrupt one stored byte -> orgi_crc32 mismatch
+    try f.writePositionalAll(io, "X", base + nimg.data_offset + 100);
+    try std.testing.expectError(error.Fail, nimg.verify(alloc, &err, io, f, base, seg_size));
 }
