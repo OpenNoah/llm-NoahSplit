@@ -9,3 +9,4 @@ zig-out/
 .vscode*
 **/__pycache__
 .DS_Store
+nimg

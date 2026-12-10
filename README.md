@@ -1,7 +1,8 @@
 # mkpkg
 
 Create, extract or inspect `upgrade.bin` files for Noah mobile learning
-devices (np1000-family and np890-family packages).
+devices (np1000-family and np890-family packages), plus the `nimg` tool to
+convert NIMG package segments (`fstype 15`) to raw disk images and back.
 
 Written in Zig — a 1:1 port of the original C++ implementation
 (`main.cpp`/`np1000.cpp`/`np890.cpp`/`info.c`/`xor.cpp`/`conv.c`, removed
@@ -18,12 +19,14 @@ zig build test     # unit tests
 make test          # unit tests + byte-parity suite (needs C++ reference binaries)
 ```
 
-`zig build` produces eight binaries in `zig-out/bin/`: `mkpkg`, `pkginfo`,
-`xor`, `conv` for the host, and the same four as `*.mipsel` — static musl,
-MIPS32 little-endian, targeting the Ingenic JZ4740/XBurst CPUs of the Noah
-devices (same CPU model as OpenNoah/bootrom; the vendor toolchain's "MIPS-I"
-ELF stamps are a kernel CPU-code bug — the cores are MIPS32, and the vendor
-kernel/libc demonstrably use MIPS-II+ atomics and FPU instructions).
+`zig build` produces nine binaries in `zig-out/bin/`: `mkpkg`, `pkginfo`,
+`xor`, `conv`, `nimg` for the host, and the first four as `*.mipsel` —
+static musl, MIPS32 little-endian, targeting the Ingenic JZ4740/XBurst CPUs
+of the Noah devices (same CPU model as OpenNoah/bootrom; the vendor
+toolchain's "MIPS-I" ELF stamps are a kernel CPU-code bug — the cores are
+MIPS32, and the vendor kernel/libc demonstrably use MIPS-II+ atomics and
+FPU instructions). `nimg` is host-only (the devices flash NIMG containers
+directly; they never convert).
 
 ## Usage
 
@@ -39,6 +42,9 @@ kernel/libc demonstrably use MIPS-II+ atomics and FPU instructions).
 ./pkginfo upgrade.bin                         # header dump
 ./xor --pattern=np890 [--offset=N] [--size=N] in.bin out.bin
 ./conv < in.bin > out.bin                     # header codec filter
+./nimg decode segment.nimg raw.img            # NIMG container -> raw image
+./nimg encode raw.img segment.nimg            # raw image -> NIMG container
+./nimg info segment.nimg                      # header + block summary
 ```
 
 ## Extended cfg (zig-only optional keys)
@@ -60,12 +66,34 @@ All keys are optional: a C++-extracted cfg (no extended keys) creates with
 zero-filled reserved areas, byte-identical to the C++ tool's output. The
 C++ `mkpkg` rejects the extended keys (`Unrecognised ... configuration`).
 
-## fstype names & NIMG verification
+## fstype names & NIMG
 
 `fstype=15` — the NP6800 NIMG container (vendor `ext3_qc`: a **sparse**
-encoded image, magic `NIMG`; zero blocks are not stored) — is named
-**`nimg`**; the original C++ printed `unknown15`. Both names parse back to
-15.
+encoded disk image, magic `NIMG`) — is named **`nimg`**; the original C++
+printed `unknown15`. Both names parse back to 15.
+
+`mkpkg --extract` writes NIMG segments in container form. The `nimg` tool
+converts them to raw images for inspection/mounting/modification and back:
+
+```
+./nimg decode segment06.bin settings.img    # verifies orgi_crc32 (device
+                                            # write_qc check); --no-verify
+                                            # to skip
+./nimg encode settings.img segment06.new    # canonical minimal sparse form
+./nimg info   segment06.bin                 # block/header summary (no CRCs)
+```
+
+- `decode` writes `pos_array_len x block_len` bytes: stored blocks verbatim,
+  skipped blocks as zeros (the raw image is always a multiple of
+  `block_len`; vendor images are exact multiples).
+- `encode` skips every all-zero block. **Vendor containers may also store
+  all-zero blocks** (encoder quirk: seg06 stores 153 zero blocks among 192 —
+  no content-based rule derivable, see `../np6800p/upgrade-re/RESEARCH.md`
+  §1.1), so re-encoded output is *smaller* and not byte-identical to vendor
+  files, but decodes to the same image. A trailing partial block is
+  zero-padded.
+- `orgi_length` is a u32 truncated mod 2^32 for decoded sizes > 4 GiB (the
+  vendor does the same; seg09 = 5.86 GiB decoded).
 
 Checksums (both are vendor CRC-32: reflected table, **init 0, no final
 xor** — *not* zlib's CRC-32):
@@ -76,8 +104,9 @@ xor** — *not* zlib's CRC-32):
 Verification matrix: `--extract` always verifies both (all segments, incl.
 NIMG); `--create` always calculates both and fully verifies NIMG segments
 (failing on `orgi_crc32` mismatch) plus checks any `crc=`/`nimg_*` keys
-present; `--info` verifies nothing (fast metadata dump). Format details
-and the reverse-engineering writeup: `../np6800p/upgrade-re/RESEARCH.md`.
+present; `--info` verifies nothing (fast metadata dump); `nimg decode`
+verifies by default. Format details and the reverse-engineering writeup:
+`../np6800p/upgrade-re/RESEARCH.md`.
 
 ## Auxiliary scripts
 

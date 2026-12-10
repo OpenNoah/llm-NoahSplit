@@ -17,6 +17,10 @@
 #   5. pkginfo stdout identical modulo the fstype-15 naming
 #   6. mipsel binaries (qemu-mipsel) produce identical outputs (pkginfo,
 #      mkpkg --info, xor, conv on samples)
+#   7. nimg tool: decode->encode->decode of a real NIMG segment yields the
+#      same image (semantic round-trip; container byte-identity with the
+#      vendor is NOT expected — vendor encoder quirk, RESEARCH.md §1.1);
+#      decode verifies CRC by default, --no-verify skips it
 set -euo pipefail
 
 FW=${1:-$HOME/qemu-virt/np6800p/upgrade-1.0.9.bin}
@@ -110,6 +114,33 @@ elif grep -q 'orgi_crc32 mismatch' "$WORK/neg/neg.log"; then
     ok "corrupt NIMG segment: create fails with orgi_crc32 mismatch"
 else
     bad "corrupt NIMG segment: unexpected failure"; tail -2 "$WORK/neg/neg.log"
+fi
+
+# e) nimg tool: decode -> encode -> decode must be semantically stable.
+#    Byte-identity of the RE-ENCODED container with the vendor file is NOT
+#    expected: the vendor encoder stores many all-zero blocks (seg06: 153 of
+#    192 stored blocks are zero — no content-based rule derivable; see
+#    upgrade-re/RESEARCH.md), while ours emits the canonical minimal sparse
+#    form. Compare the decoded images, not the containers.
+mkdir -p "$WORK/nimgtool"
+if ( cd "$WORK/nimgtool" && \
+     "$ZIG_BIN/nimg" decode "$WORK/zig/segment06.bin" raw1.img && \
+     "$ZIG_BIN/nimg" encode raw1.img mine.nimg && \
+     "$ZIG_BIN/nimg" decode mine.nimg raw2.img && \
+     cmp -s raw1.img raw2.img ); then
+    ok "nimg tool: segment06 decode->encode->decode identical"
+else
+    bad "nimg tool: semantic round-trip differs"
+fi
+# corruption is rejected by default, --no-verify skips the CRC
+cp "$WORK/zig/segment06.bin" "$WORK/nimgtool/corrupt.nimg"
+printf '\xff' | dd of="$WORK/nimgtool/corrupt.nimg" bs=1 seek=$((0x100000 + 100)) conv=notrunc status=none
+if ( cd "$WORK/nimgtool" && "$ZIG_BIN/nimg" decode corrupt.nimg /dev/null 2> nv.log ); then
+    bad "nimg tool: corrupt segment should fail decode"
+elif ( cd "$WORK/nimgtool" && "$ZIG_BIN/nimg" decode --no-verify corrupt.nimg nv.raw 2>/dev/null ); then
+    ok "nimg tool: decode verifies by default; --no-verify skips CRC"
+else
+    bad "nimg tool: --no-verify should have succeeded"
 fi
 
 # re-extract the EXTENDED repack (byte-identical to the original): stable

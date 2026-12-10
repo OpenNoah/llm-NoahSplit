@@ -138,3 +138,131 @@ test "nimg: parse + verify synthetic image" {
     try f.writePositionalAll(io, "X", base + nimg.data_offset + 100);
     try std.testing.expectError(error.Fail, nimg.verify(alloc, &err, io, f, base, seg_size));
 }
+
+test "nimg: encode/decode roundtrip (stored + zero blocks)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var err: common.Err = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blk: u32 = 512; // small for the test; the vendor uses 32768
+    // raw image: block0 data, block1 all zeros, block2 data
+    const raw = try alloc.alloc(u8, 3 * blk);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    for (raw[0..blk], 0..) |*b, i| b.* = @intCast(i & 0xff);
+    for (raw[2 * blk .. 3 * blk], 0..) |*b, i| b.* = @intCast(0xff - (i & 0xff));
+
+    var rawf = try tmp.dir.createFile(io, "t.raw", .{ .read = true });
+    defer rawf.close(io);
+    try rawf.writePositionalAll(io, raw, 0);
+
+    var nf = try tmp.dir.createFile(io, "t.nimg", .{ .read = true });
+    defer nf.close(io);
+    try nimg.encode(alloc, &err, io, rawf, nf, blk);
+
+    // header fields
+    var hb: [32]u8 = undefined;
+    _ = try nf.readPositionalAll(io, &hb, 0);
+    try std.testing.expectEqualStrings(nimg.magic, hb[0..4]);
+    try std.testing.expectEqual(blk, std.mem.readInt(u32, hb[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, hb[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 3 * blk), std.mem.readInt(u32, hb[12..16], .little));
+    // CRC chains over the STORED blocks only, in order (block1 skipped)
+    const exp_crc = common.np_crc32(common.np_crc32(0, raw[0..blk]), raw[2 * blk .. 3 * blk]);
+    try std.testing.expectEqual(exp_crc, std.mem.readInt(u32, hb[16..20], .little));
+
+    // decode back: exact roundtrip, verification on
+    var df = try tmp.dir.createFile(io, "t.out", .{ .read = true });
+    defer df.close(io);
+    const h = try nimg.decode(alloc, &err, io, nf, 0, try nf.length(io), df, true);
+    try std.testing.expectEqual(blk, h.block_len);
+    try std.testing.expectEqual(exp_crc, h.orgi_crc32);
+    const got = try alloc.alloc(u8, 3 * blk);
+    defer alloc.free(got);
+    _ = try df.readPositionalAll(io, got, 0);
+    try std.testing.expectEqualSlices(u8, raw, got);
+    try std.testing.expectEqual(@as(u64, 3 * blk), try df.length(io));
+
+    // corrupt a stored block -> decode with verify must fail
+    try nf.writePositionalAll(io, "X", nimg.data_offset + 10);
+    try std.testing.expectError(error.Fail, nimg.decode(alloc, &err, io, nf, 0, try nf.length(io), df, true));
+}
+
+test "nimg: encode pads a trailing partial block" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var err: common.Err = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blk: u32 = 512;
+    // 2 full blocks + 100 nonzero bytes -> 3 blocks, last zero-padded
+    const raw = try alloc.alloc(u8, 2 * blk + 100);
+    defer alloc.free(raw);
+    @memset(raw, 0x5a);
+
+    var rawf = try tmp.dir.createFile(io, "t.raw", .{ .read = true });
+    defer rawf.close(io);
+    try rawf.writePositionalAll(io, raw, 0);
+
+    var nf = try tmp.dir.createFile(io, "t.nimg", .{ .read = true });
+    defer nf.close(io);
+    try nimg.encode(alloc, &err, io, rawf, nf, blk);
+
+    var df = try tmp.dir.createFile(io, "t.out", .{ .read = true });
+    defer df.close(io);
+    _ = try nimg.decode(alloc, &err, io, nf, 0, try nf.length(io), df, true);
+    try std.testing.expectEqual(@as(u64, 3 * blk), try df.length(io));
+    const got = try alloc.alloc(u8, 3 * blk);
+    defer alloc.free(got);
+    _ = try df.readPositionalAll(io, got, 0);
+    try std.testing.expectEqualSlices(u8, raw, got[0 .. 2 * blk + 100]);
+    for (got[2 * blk + 100 ..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+test "nimg: all-zero image (no stored blocks) roundtrips" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var err: common.Err = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blk: u32 = 512;
+    // the container file must still span the fixed 1 MiB pos region
+    var rawf = try tmp.dir.createFile(io, "t.raw", .{ .read = true });
+    defer rawf.close(io);
+    try rawf.setLength(io, 2 * blk); // sparse zeros
+
+    var nf = try tmp.dir.createFile(io, "t.nimg", .{ .read = true });
+    defer nf.close(io);
+    try nimg.encode(alloc, &err, io, rawf, nf, blk);
+    try std.testing.expectEqual(nimg.data_offset, try nf.length(io));
+
+    var df = try tmp.dir.createFile(io, "t.out", .{ .read = true });
+    defer df.close(io);
+    const h = try nimg.decode(alloc, &err, io, nf, 0, try nf.length(io), df, true);
+    try std.testing.expectEqual(@as(u32, 2), h.pos_array_len);
+    try std.testing.expectEqual(@as(u32, 0), h.orgi_crc32); // nothing stored
+    try std.testing.expectEqual(@as(u64, 2 * blk), try df.length(io));
+    const got = try alloc.alloc(u8, 2 * blk);
+    defer alloc.free(got);
+    _ = try df.readPositionalAll(io, got, 0);
+    for (got) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+test "nimg: encode block_len validation + empty input" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var err: common.Err = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f = try tmp.dir.createFile(io, "t", .{ .read = true });
+    defer f.close(io);
+    try std.testing.expectError(error.Fail, nimg.encode(alloc, &err, io, f, f, 0));
+    try std.testing.expectError(error.Fail, nimg.encode(alloc, &err, io, f, f, 12)); // not % 8
+    // empty input encodes fine: 0 blocks, container spans the pos region
+    try nimg.encode(alloc, &err, io, f, f, 32768);
+    try std.testing.expectEqual(nimg.data_offset, try f.length(io));
+}

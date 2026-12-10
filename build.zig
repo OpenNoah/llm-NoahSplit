@@ -45,6 +45,20 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(mexe);
     }
 
+    // nimg — NIMG container <-> raw image converter. Host-only: the devices
+    // flash NIMG containers directly (vendor write_qc), they never convert.
+    {
+        const exe = b.addExecutable(.{
+            .name = "nimg",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/nimgtool.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        b.installArtifact(exe);
+    }
+
     // Unit tests (crc32/codec/fstype primitives)
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
