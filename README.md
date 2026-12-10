@@ -1,8 +1,9 @@
-# mkpkg
+# NoahSplit
 
-Create, extract or inspect `upgrade.bin` files for Noah mobile learning
-devices (np1000-family and np890-family packages), plus the `nimg` tool to
-convert NIMG package segments (`fstype 15`) to raw disk images and back.
+Firmware tooling for Noah mobile learning devices: create, extract or
+inspect `upgrade.bin` packages (np1000-family and np890-family), plus the
+`nimg` tool to convert NIMG package segments (`fstype 15`) to raw disk
+images and back.
 
 Written in Zig — a 1:1 port of the original C++ implementation
 (`main.cpp`/`np1000.cpp`/`np890.cpp`/`info.c`/`xor.cpp`/`conv.c`, removed
@@ -107,6 +108,29 @@ NIMG); `--create` always calculates both and fully verifies NIMG segments
 present; `--info` verifies nothing (fast metadata dump); `nimg decode`
 verifies by default. Format details and the reverse-engineering writeup:
 `../np6800p/upgrade-re/RESEARCH.md`.
+
+## Verification status
+
+Everything below is verified against the real NP6800+ firmware
+(`upgrade-1.0.9.bin`, 3.4 GB; analysis notes in `../np6800p/`):
+
+- **C++ parity** — `tests/parity.sh`, 14 checks, all passing: extract and
+  repack byte-identical to the C++ tool's output, extended-cfg create
+  reproduces the vendor `upgrade.bin` byte-for-byte, corrupted segments are
+  rejected, the four `*.mipsel` binaries behave identically under
+  `qemu-mipsel`, and the `nimg` decode→encode→decode round-trip is stable.
+- **NIMG decode** — `orgi_crc32` verifies on all five segments (the same
+  check the device-side `write_qc` performs against the flashed
+  partition), and the decoded partitions were compared against the vendor
+  system image `../np6800p/upgrade-1.0.9.qcow2` (8 GiB): the boot loader,
+  both kernels and the complete 5.86 GiB udisk partition (seg09 —
+  including every skipped zero block) are **byte-identical**. The other
+  four partitions carry the same filesystems (identical ext UUIDs; for
+  rootfs/ProgFS/Data identical superblocks too) but are assembled from
+  overlapping duplicate copies, and Settings' primary is a device-captured
+  used generation (mounted twice, clock unset at 1999-11-30,
+  `s_free_blocks_count` 41604 → 40654) — full characterization:
+  `../np6800p/NOTES.md` §5.
 
 ## Auxiliary scripts
 
