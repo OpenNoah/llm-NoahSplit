@@ -47,25 +47,33 @@ mkdir -p "$WORK/ref" "$WORK/zig"
 if diff -r "$WORK/ref" "$WORK/zig" > "$WORK/diff.txt" 2>&1; then
     ok "extract: segments + cfg + logs byte-identical"
 else
-    # allow the intentional fstype naming difference, then re-diff
-    sed 's/^fstype=nimg$/fstype=unknown15/' "$WORK/zig/pkg.cfg" > "$WORK/pkg.cfg.norm"
+    # allow the intentional zig extensions (fstype naming + optional
+    # extended-cfg keys), then re-diff
+    sed -e 's/^fstype=nimg$/fstype=unknown15/' \
+        -e '/^reserved=/d' -e '/^devraw=/d' \
+        -e '/^nimg_blocks=/d' -e '/^nimg_crc32=/d' \
+        -e '/^slot[0-9][0-9]=/d' \
+        -e 's/^crc=\(0x[0-9a-f]*\)$/# crc=\1/' \
+        "$WORK/zig/pkg.cfg" > "$WORK/pkg.cfg.norm"
     if diff -r --exclude=pkg.cfg "$WORK/ref" "$WORK/zig" >/dev/null 2>&1 &&
        diff "$WORK/ref/pkg.cfg" "$WORK/pkg.cfg.norm" >/dev/null 2>&1; then
-        ok "extract: identical modulo fstype-15 naming (nimg vs unknown15)"
+        ok "extract: identical modulo fstype-15 naming + extended-cfg keys"
     else
         bad "extract mismatch:"; head -40 "$WORK/diff.txt"
     fi
 fi
 
 # ---------------------------------------------------------------- repack
-# NOTE: the vendor's original upgrade.bin carries non-zero data in areas the
-# mkpkg format ignores (header bytes 12..63, and after-NUL bytes in each
-# dev field — the latter hold the NIMG block counts/checksums). Both the C++
-# and the Zig --create zero those areas, so a byte-identical reproduction of
-# the vendor file is impossible with either tool. Parity is therefore:
-#   a) zig --create == C++ --create from the same cfg (byte-identical), and
-#   b) semantic equality with the original: re-extracting the repacked file
-#      yields identical segments + cfg (all mkpkg-tracked fields).
+# Parity checks:
+#   a) zig --create == C++ --create from the same C++ cfg (byte-identical;
+#      a C++ cfg has no extended keys, so reserved areas are zero-filled
+#      exactly like C++),
+#   b) zig --create from the ZIG extended cfg reproduces the vendor original
+#      byte-for-byte (reserved header bytes, junk slots, dev stash and the
+#      named NIMG fields all live in the cfg itself),
+#   c) semantic round-trip: re-extracting the repacked file yields identical
+#      segments + cfg,
+#   d) negative: a corrupted NIMG segment fails create (orgi_crc32 check).
 mkdir -p "$WORK/repack" "$WORK/repack-cpp"
 ( cd "$WORK/repack" && "$ZIG_BIN/mkpkg" --create "$WORK/ref/pkg.cfg" repacked.bin 2> create.log )
 ( cd "$WORK/repack-cpp" && "$REF_DIR/mkpkg" --create "$WORK/ref/pkg.cfg" repacked-cpp.bin 2> create.log )
@@ -76,31 +84,40 @@ else
     cmp "$WORK/repack/repacked.bin" "$WORK/repack-cpp/repacked-cpp.bin" 2>&1 | head -3 || true
 fi
 
-# zig create from the zig cfg (fstype=nimg) must equal the C++-cfg create
-mkdir -p "$WORK/repack2"
-( cd "$WORK/repack2" && "$ZIG_BIN/mkpkg" --create "$WORK/zig/pkg.cfg" repacked2.bin 2> create.log )
-if cmp -s "$WORK/repack2/repacked2.bin" "$WORK/repack/repacked.bin"; then
-    ok "repack: cfg fstype naming (nimg vs unknown15) is representationally identical"
+# b) extended-cfg byte identity (no template needed — the cfg carries it)
+mkdir -p "$WORK/repack-ext"
+( cd "$WORK/repack-ext" && "$ZIG_BIN/mkpkg" --create "$WORK/zig/pkg.cfg" extended.bin 2> create.log )
+if cmp -s "$WORK/repack-ext/extended.bin" "$FW"; then
+    ok "repack extended-cfg: byte-identical to vendor upgrade.bin"
 else
-    bad "repack from zig cfg differs"
+    bad "repack extended-cfg not byte-identical"
+    cmp "$WORK/repack-ext/extended.bin" "$FW" 2>&1 | head -3 || true
 fi
 
-# Zig-only --template: preserving the vendor's reserved header bytes must
-# reproduce the original upgrade.bin byte-for-byte
-mkdir -p "$WORK/repack-tmpl"
-( cd "$WORK/repack-tmpl" && "$ZIG_BIN/mkpkg" --create --template="$FW" "$WORK/ref/pkg.cfg" identical.bin 2> create.log )
-if cmp -s "$WORK/repack-tmpl/identical.bin" "$FW"; then
-    ok "repack --template: byte-identical to vendor upgrade.bin"
+# d) negative: corrupted NIMG segment must fail create
+mkdir -p "$WORK/neg"
+cp "$WORK/zig/pkg.cfg" "$WORK/neg/"
+cp "$WORK/zig/segment06.bin" "$WORK/neg/"
+for f in "$WORK"/zig/segment*.bin; do
+    b=$(basename "$f")
+    [ "$b" = segment06.bin ] && continue
+    ln -s "$f" "$WORK/neg/$b"
+done
+printf '\xff' | dd of="$WORK/neg/segment06.bin" bs=1 seek=$((0x100000 + 100)) conv=notrunc 2>/dev/null
+if ( cd "$WORK/neg" && "$ZIG_BIN/mkpkg" --create pkg.cfg bad.bin 2> neg.log ); then
+    bad "corrupt NIMG segment: create should have failed"
+elif grep -q 'orgi_crc32 mismatch' "$WORK/neg/neg.log"; then
+    ok "corrupt NIMG segment: create fails with orgi_crc32 mismatch"
 else
-    bad "repack --template not byte-identical"
-    cmp "$WORK/repack-tmpl/identical.bin" "$FW" 2>&1 | head -3 || true
+    bad "corrupt NIMG segment: unexpected failure"; tail -2 "$WORK/neg/neg.log"
 fi
 
-# re-extract the repacked bin: stable round-trip (logs legitimately differ —
-# they embed the input path; compare segments + cfg only, against the zig
-# extraction so both cfgs use the same fstype naming)
+# re-extract the EXTENDED repack (byte-identical to the original): stable
+# round-trip — logs legitimately differ (they embed the input path; compare
+# segments + cfg only, against the zig extraction so both cfgs are the same
+# extended flavor)
 mkdir -p "$WORK/reextract"
-( cd "$WORK/reextract" && "$ZIG_BIN/mkpkg" --extract "$WORK/repack/repacked.bin" pkg.cfg 2> extract.log )
+( cd "$WORK/reextract" && "$ZIG_BIN/mkpkg" --extract "$WORK/repack-ext/extended.bin" pkg.cfg 2> extract.log )
 if diff -r --exclude=extract.log "$WORK/zig" "$WORK/reextract" >/dev/null 2>&1; then
     ok "re-extract: segments + cfg identical to first extraction (round-trip stable)"
 else

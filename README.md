@@ -29,18 +29,36 @@ kernel/libc demonstrably use MIPS-II+ atomics and FPU instructions).
 
 ```
 ./mkpkg --extract upgrade.bin out/pkg.cfg     # split into segmentNN.bin + cfg
-./mkpkg --create  out/pkg.cfg upgrade.bin     # join back
-./mkpkg --create --template=upgrade.bin out/pkg.cfg upgrade-new.bin
-                                              # join back preserving the
-                                              # vendor's reserved header
-                                              # bytes (byte-identical repack
-                                              # of unchanged content)
-./mkpkg --info    upgrade.bin out/pkg.cfg     # cfg only, no segments
+                                              # (verifies every segment:
+                                              #  package CRC + NIMG orgi_crc32)
+./mkpkg --create  out/pkg.cfg upgrade.bin     # join back (always calculates
+                                              #  CRCs; checks optional keys)
+./mkpkg --info    upgrade.bin out/pkg.cfg     # cfg only, no segments,
+                                              #  no CRC verification (fast)
 ./mkpkg --type=np890 --extract update.bin log.txt
 ./pkginfo upgrade.bin                         # header dump
 ./xor --pattern=np890 [--offset=N] [--size=N] in.bin out.bin
 ./conv < in.bin > out.bin                     # header codec filter
 ```
+
+## Extended cfg (zig-only optional keys)
+
+`mkpkg --extract` records the vendor's reserved header data as optional
+hex/decimal keys, so `mkpkg --create` from that cfg reproduces the original
+`upgrade.bin` **byte-for-byte** (no sidecar files needed):
+
+| key | section | meaning |
+|---|---|---|
+| `reserved=` | `[header]` | vendor-reserved header bytes 12..64 (52 B hex) |
+| `slotNN=` | `[header]` | raw 64 B of an unused (size==0) package slot — the vendor leaves garbage there |
+| `devraw=` | `[pkg]` | exact 44-byte dev field (string + NUL + vendor stash tail) |
+| `nimg_blocks=` | `[pkg]` | NIMG `pos_array_len` (vendor stash at dev+26) — proper name from the device tool |
+| `nimg_crc32=` | `[pkg]` | NIMG `orgi_crc32` (vendor stash at dev+30) |
+| `crc=` | `[pkg]` | segment CRC — **checked** against the computed value on create (mismatch = error); the C++ tool instead *overrides* with it |
+
+All keys are optional: a C++-extracted cfg (no extended keys) creates with
+zero-filled reserved areas, byte-identical to the C++ tool's output. The
+C++ `mkpkg` rejects the extended keys (`Unrecognised ... configuration`).
 
 ## fstype names & NIMG verification
 
@@ -52,18 +70,14 @@ encoded image, magic `NIMG`; zero blocks are not stored) — is named
 Checksums (both are vendor CRC-32: reflected table, **init 0, no final
 xor** — *not* zlib's CRC-32):
 
-- package header `crc`: over the whole segment blob — verified on extract,
-  recomputed on create (same as the C++ tool);
-- NIMG `orgi_crc32` (container header +0x10): over the stored blocks only.
-  Zig `mkpkg --extract` verifies it for every fstype-15 segment (silent on
-  success, hard error on mismatch) — the same check the device-side
-  `write_qc` performs against the flashed partition.
+- package header `crc`: over the whole segment blob;
+- NIMG `orgi_crc32`: over the stored blocks only.
 
-Format details and the full reverse-engineering writeup:
-`../np6800p/upgrade-re/RESEARCH.md`. With `--template`, the vendor-stashed
-NIMG metadata in the package header's dev-reserved area (pos_array_len at
-dev+26, orgi_crc32 at dev+30) is refreshed from each segment's actual NIMG
-header.
+Verification matrix: `--extract` always verifies both (all segments, incl.
+NIMG); `--create` always calculates both and fully verifies NIMG segments
+(failing on `orgi_crc32` mismatch) plus checks any `crc=`/`nimg_*` keys
+present; `--info` verifies nothing (fast metadata dump). Format details
+and the reverse-engineering writeup: `../np6800p/upgrade-re/RESEARCH.md`.
 
 ## Auxiliary scripts
 

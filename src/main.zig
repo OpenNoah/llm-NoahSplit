@@ -18,7 +18,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     var in: []const u8 = "";
     var out: []const u8 = "";
-    var template_path: ?[]const u8 = null;
     var type_: Type = .np1000;
     var op: Op = .create;
     var help = false;
@@ -37,11 +36,6 @@ pub fn main(init: std.process.Init) !u8 {
             type_ = .np890;
         } else if (std.mem.eql(u8, arg, "--type=np1000")) {
             type_ = .np1000;
-        } else if (std.mem.startsWith(u8, arg, "--template=")) {
-            // Zig extension (no C++ counterpart): preserve the template
-            // file's vendor-reserved header bytes for a byte-identical
-            // repack of unchanged content.
-            template_path = arg["--template=".len..];
         } else if (std.mem.eql(u8, arg, "--create")) {
             op = .create;
         } else if (std.mem.eql(u8, arg, "--extract")) {
@@ -68,7 +62,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     var err: common.Err = .{};
-    run(gpa, io, &err, type_, op, in, out, template_path) catch |e| switch (e) {
+    run(gpa, io, &err, type_, op, in, out) catch |e| switch (e) {
         error.Fail => {
             try common.eprint(io, "Error: {s}\n", .{err.slice()});
             return 1;
@@ -89,14 +83,13 @@ fn run(
     op: Op,
     in: []const u8,
     out: []const u8,
-    template_path: ?[]const u8,
 ) !void {
     if (type_ == .np890) {
         if (op == .create) return err.set("Unsupported operation", .{});
         try np890.extract(alloc, io, err, in, out, op == .extract);
     } else {
         if (op == .create) {
-            try np1000.create(alloc, io, err, in, out, template_path);
+            try np1000.create(alloc, io, err, in, out);
         } else {
             try np1000.extract(alloc, io, err, in, out, op == .extract);
         }

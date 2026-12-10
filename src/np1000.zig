@@ -175,6 +175,7 @@ pub fn crcFile(
     err: *Err,
     io: Io,
     file: Io.File,
+    base: u64,
     size: u64,
     fsty: u32,
     tag: []const u8,
@@ -185,7 +186,7 @@ pub fn crcFile(
 
     var crc: u32 = 0;
     var remaining = size;
-    var pos: u64 = 0;
+    var pos = base;
     switch (fsty) {
         FsUbifs => {
             const leb = tagUbifsLebSize(tag);
@@ -262,9 +263,40 @@ pub fn extract(
     const cw = &cfg_fw.interface;
     defer cw.flush() catch {};
 
+    // Prescan: unused (size==0) package slots may carry vendor garbage
+    // bytes (observed on NP6800: entry 4 is fully populated with junk) —
+    // capture them so create() reproduces the original header byte-exact.
+    const SlotHex = struct { idx: usize, hex: []const u8 };
+    var slot_hexes = std.ArrayList(SlotHex).empty;
+    defer {
+        for (slot_hexes.items) |sh| alloc.free(sh.hex);
+        slot_hexes.deinit(alloc);
+    }
+    {
+        var si: usize = 1;
+        while (si <= PKG_COUNT) : (si += 1) {
+            const se = PkgEntry{ .i = si };
+            if (se.size(header) != 0) continue;
+            const slot = header[64 + (si - 1) * PKG_SIZE .. 64 + si * PKG_SIZE];
+            if (allZero(slot)) continue;
+            try slot_hexes.append(alloc, .{ .idx = si, .hex = try toHex(alloc, slot) });
+        }
+    }
+
     try cw.print("[header]\n", .{});
     try cw.print("tag={s}\n", .{tag});
     try cw.print("ver=0x{x:0>8}\n", .{headerVer(header)});
+    // Optional: vendor-reserved header bytes (12..64) — recorded only when
+    // non-zero; create() consumes them for a byte-identical repack.
+    if (!allZero(header[12..64])) {
+        const reserved_hex = try toHex(alloc, header[12..64]);
+        defer alloc.free(reserved_hex);
+        try cw.print("reserved={s}\n", .{reserved_hex});
+    }
+    // Optional: raw unused package slots (slotNN = 128 hex chars)
+    for (slot_hexes.items) |sh| {
+        try cw.print("slot{d:0>2}={s}\n", .{ sh.idx, sh.hex });
+    }
 
     const out_dir = std.fs.path.dirname(out_cfg);
 
@@ -283,6 +315,19 @@ pub fn extract(
         var nn_buf: [8]u8 = undefined;
         const nn = std.fmt.bufPrint(&nn_buf, "{d:0>2}", .{i}) catch unreachable;
 
+        // NIMG: in --extract mode, full device-equivalent verification
+        // (orgi_crc32 over the stored blocks — what write_qc checks
+        // against the flashed partition), from the input file at the
+        // segment offset. In --info mode only the cheap 32-byte header
+        // parse (for the named cfg keys); --info verifies no CRCs.
+        var nimg_hdr: ?nimg.Header = null;
+        if (efs == FsNimg) {
+            nimg_hdr = if (ext)
+                try nimg.verify(alloc, err, io, in_file, eoff, esize)
+            else
+                try nimg.parseHeader(err, io, in_file, eoff);
+        }
+
         try cw.print("\n[pkg]\n", .{});
         try cw.print("name=sgmnt{s}\n", .{nn});
         try cw.print("idx={d}\n", .{i});
@@ -290,61 +335,70 @@ pub fn extract(
         try cw.print("file=segment{s}.bin\n", .{nn});
         try cw.print("ver=0x{x:0>8}\n", .{ever});
         try cw.print("dev={s}\n", .{edev});
+        // Optional: raw 44-byte dev field (string + NUL + vendor-reserved
+        // tail) — recorded only when the tail is non-zero; the exact
+        // carrier for byte-identical repacks.
+        const dev_field = e.dev(header);
+        const slen = @min(edev.len + 1, dev_field.len);
+        if (!allZero(dev_field[slen..])) {
+            const devraw_hex = try toHex(alloc, dev_field);
+            defer alloc.free(devraw_hex);
+            try cw.print("devraw={s}\n", .{devraw_hex});
+        }
+        // Optional, named: the vendor NIMG stash fields mkpkg uses — proper
+        // names from the device tool (image->pos_array_len / orgi_crc32).
+        if (nimg_hdr) |h| {
+            try cw.print("nimg_blocks={d}\n", .{h.pos_array_len});
+            try cw.print("nimg_crc32=0x{x:0>8}\n", .{h.orgi_crc32});
+        }
         try cw.print("fstype={s}\n", .{fstypeDisplay(efs)});
-        try cw.print("# crc=0x{x:0>8}\n", .{ecrc});
+        // Optional key (was a C++ comment "# crc="): create() checks it.
+        try cw.print("crc=0x{x:0>8}\n", .{ecrc});
 
-        if (!ext) continue;
+        if (ext) {
+            const seg_name = try std.fmt.allocPrint(alloc, "segment{s}.bin", .{nn});
+            defer alloc.free(seg_name);
+            const seg_path = try common.pathJoin(alloc, out_dir, seg_name);
+            defer alloc.free(seg_path);
 
-        const seg_name = try std.fmt.allocPrint(alloc, "segment{s}.bin", .{nn});
-        defer alloc.free(seg_name);
-        const seg_path = try common.pathJoin(alloc, out_dir, seg_name);
-        defer alloc.free(seg_path);
+            const seg_file = cwd.createFile(io, seg_path, .{}) catch
+                return err.set("Could not open output file {s}", .{seg_path});
+            defer seg_file.close(io);
+            var seg_fw = seg_file.writer(io, &seg_buf_static);
+            const sw = &seg_fw.interface;
 
-        const seg_file = cwd.createFile(io, seg_path, .{}) catch
-            return err.set("Could not open output file {s}", .{seg_path});
-        defer seg_file.close(io);
-        var seg_fw = seg_file.writer(io, &seg_buf_static);
-        const sw = &seg_fw.interface;
+            // stderr log — hex carryover quirk: first segment decimal, rest hex
+            if (first) {
+                try common.eprint(io, "if={s} of={s} skip={d} size={d} crc=0x{x:0>8}\n", .{ in_path, seg_path, eoff, esize, ecrc });
+            } else {
+                try common.eprint(io, "if={s} of={s} skip={x} size={x} crc=0x{x:0>8}\n", .{ in_path, seg_path, eoff, esize, ecrc });
+            }
+            first = false;
 
-        // stderr log — hex carryover quirk: first segment decimal, rest hex
-        if (first) {
-            try common.eprint(io, "if={s} of={s} skip={d} size={d} crc=0x{x:0>8}\n", .{ in_path, seg_path, eoff, esize, ecrc });
-        } else {
-            try common.eprint(io, "if={s} of={s} skip={x} size={x} crc=0x{x:0>8}\n", .{ in_path, seg_path, eoff, esize, ecrc });
+            // stream-copy esize bytes from eoff (align 1: no padding)
+            const chunk = try alloc.alloc(u8, 4 * 1024 * 1024);
+            defer alloc.free(chunk);
+            var remaining: u64 = esize;
+            var pos: u64 = eoff;
+            while (remaining > 0) {
+                const want: usize = @intCast(@min(chunk.len, remaining));
+                const n = try in_file.readPositionalAll(io, chunk[0..want], pos);
+                if (n != want) return err.set("Unexpected EOF from {s}", .{in_path});
+                try sw.writeAll(chunk[0..n]);
+                remaining -= n;
+                pos += n;
+            }
+            try sw.flush();
+
+            // verify CRC by re-reading the written file (verify_crc32)
+            const vfile = cwd.openFile(io, seg_path, .{}) catch
+                return err.set("Could not open input file {s}", .{seg_path});
+            defer vfile.close(io);
+            const vcrc = try crcFile(alloc, err, io, vfile, 0, esize, efs, tag);
+            if (vcrc != ecrc) return err.set("Checksum mismatch!", .{});
         }
-        first = false;
-
-        // stream-copy esize bytes from eoff (align 1: no padding)
-        const chunk = try alloc.alloc(u8, 4 * 1024 * 1024);
-        defer alloc.free(chunk);
-        var remaining: u64 = esize;
-        var pos: u64 = eoff;
-        while (remaining > 0) {
-            const want: usize = @intCast(@min(chunk.len, remaining));
-            const n = try in_file.readPositionalAll(io, chunk[0..want], pos);
-            if (n != want) return err.set("Unexpected EOF from {s}", .{in_path});
-            try sw.writeAll(chunk[0..n]);
-            remaining -= n;
-            pos += n;
-        }
-        try sw.flush();
-        defer {} // keep seg_fw alive until here (close defer runs after)
-
-        // verify CRC by re-reading the written file (verify_crc32)
-        const vfile = cwd.openFile(io, seg_path, .{}) catch
-            return err.set("Could not open input file {s}", .{seg_path});
-        defer vfile.close(io);
-        const vcrc = try crcFile(alloc, err, io, vfile, esize, efs, tag);
-        if (vcrc != ecrc) return err.set("Checksum mismatch!", .{});
-
-        if (efs == FsNimg) {
-            // Device-equivalent NIMG verification: orgi_crc32 over the
-            // stored blocks (what write_qc checks against the flashed
-            // partition). Silent on success. See
-            // np6800p/upgrade-re/RESEARCH.md. Verified against the input
-            // file at the segment offset — same bytes just written.
-            _ = try nimg.verify(alloc, err, io, in_file, eoff, esize);
-        }
+        // --info writes no segments and verifies no CRCs (fast metadata
+        // dump, C++ parity)
     }
     try cw.flush();
 }
@@ -353,7 +407,65 @@ var cfg_buf_static: [4096]u8 = undefined;
 var seg_buf_static: [65536]u8 = undefined;
 
 // ---------------------------------------------------------------------------
+// helpers: hex codec for the optional extended-cfg keys + zero test
+// ---------------------------------------------------------------------------
+
+fn allZero(b: []const u8) bool {
+    for (b) |x| if (x != 0) return false;
+    return true;
+}
+
+fn toHex(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const digits = "0123456789abcdef";
+    const out = try alloc.alloc(u8, bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 15];
+    }
+    return out;
+}
+
+fn hexVal(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseHexInto(err: *Err, s: []const u8, out: []u8, what: []const u8) Fail!void {
+    if (s.len != out.len * 2)
+        return err.set("Invalid {s}= hex: {d} chars, want {d}", .{ what, s.len, out.len * 2 });
+    var i: usize = 0;
+    while (i < out.len) : (i += 1) {
+        const h = hexVal(s[i * 2]) orelse return err.set("Invalid {s}= hex char {d}", .{ what, i * 2 });
+        const l = hexVal(s[i * 2 + 1]) orelse return err.set("Invalid {s}= hex char {d}", .{ what, i * 2 + 1 });
+        out[i] = h << 4 | l;
+    }
+}
+
+/// Match "slotNN=" (NN = 01..31): returns the 1-based slot index.
+fn slotKey(line: []const u8) ?usize {
+    if (line.len < 7 or !std.mem.startsWith(u8, line, "slot")) return null;
+    const d0 = line[4];
+    const d1 = line[5];
+    if (d0 < '0' or d0 > '9' or d1 < '0' or d1 > '9') return null;
+    if (line[6] != '=') return null;
+    const idx = (d0 - '0') * 10 + (d1 - '0');
+    if (idx < 1 or idx > PKG_COUNT) return null;
+    return idx;
+}
+
+// ---------------------------------------------------------------------------
 // create (np1000.cpp create_1000)
+//
+// Extended cfg keys (all OPTIONAL — zig extension; the C++ create rejects
+// unknown keys): reserved=/devraw= carry the vendor-reserved header bytes
+// for byte-identical repacks; nimg_blocks=/nimg_crc32= name the vendor NIMG
+// stash fields mkpkg uses (checked against the segment when present).
+// crc= semantics differ from C++: the computed CRC is always written; a
+// cfg crc= is CHECKED against it (mismatch = error), not substituted.
 // ---------------------------------------------------------------------------
 
 const PkgCfg = struct {
@@ -363,8 +475,10 @@ const PkgCfg = struct {
     fsty: u32 = 0,
     file: []const u8 = "",
     dev: []const u8 = "",
-    crc: u32 = 0,
-    crcovw: bool = false,
+    crc: ?u32 = null, // optional check value (not an override)
+    devraw: ?[44]u8 = null,
+    nimg_blocks: ?u32 = null,
+    nimg_crc32: ?u32 = null,
 };
 
 const CreateCtx = struct {
@@ -372,12 +486,10 @@ const CreateCtx = struct {
     io: Io,
     err: *Err,
     header: []u8,
-    tag: []const u8,
     parent: ?[]const u8,
     out_bin: []const u8,
     ow: *Io.Writer,
     pos: *u64,
-    template_mode: bool = false,
     first_append: bool = true,
 
     /// fappend(): flush the pending [pkg] config into header + data.
@@ -396,27 +508,42 @@ const CreateCtx = struct {
             return self.err.set("Could not open input file {s}", .{filename});
         defer sbin.close(self.io);
 
-        if (self.template_mode) {
-            // Preserve the template's reserved dev bytes: the vendor stashes
-            // NIMG pos_array_len (dev+26) / orgi_crc32 (dev+30) and an
-            // unknown u32 (dev+34) there. Overlay the cfg dev string + NUL;
-            // for NIMG segments refresh the stash from the segment's actual
-            // header (content may have changed).
-            const field = self.header[ent.base() + 20 .. ent.base() + 64];
-            const n = @min(pc.dev.len, field.len - 1);
-            @memcpy(field[0..n], pc.dev[0..n]);
-            field[n] = 0;
-            if (pc.fsty == FsNimg) {
-                const h = try nimg.parseHeader(self.err, self.io, sbin, 0);
-                nimg.writeStash(field, h);
-            }
-        } else {
-            ent.setDev(self.header, pc.dev); // C++ parity: zero the tail
-        }
-
         const flen = try sbin.length(self.io);
         const ssize: u32 = @truncate(flen); // C++ uint32_t truncation
         ent.setSize(self.header, ssize);
+
+        // dev field: raw cfg bytes (when given) as the base — preserving
+        // the vendor stash — with the cfg dev string overlaid; without
+        // devraw the field is zero-filled (C++ parity).
+        const field = self.header[ent.base() + 20 .. ent.base() + 64];
+        if (pc.devraw) |raw| {
+            @memcpy(field, &raw);
+            if (pc.dev.len != 0) {
+                const n = @min(pc.dev.len, field.len - 1);
+                @memcpy(field[0..n], pc.dev[0..n]);
+                field[n] = 0;
+            }
+        } else {
+            ent.setDev(self.header, pc.dev);
+        }
+
+        // NIMG segments: full device-equivalent verification at create time
+        // (orgi_crc32 over the stored blocks), named-key consistency check,
+        // and stash refresh from the segment's actual NIMG header.
+        if (pc.fsty == FsNimg) {
+            const h = try nimg.verify(self.alloc, self.err, self.io, sbin, 0, ssize);
+            if (pc.nimg_blocks) |v| {
+                if (v != h.pos_array_len)
+                    return self.err.set("nimg_blocks={d} disagrees with {s} (NIMG pos_array_len={d})", .{ v, filename, h.pos_array_len });
+            }
+            if (pc.nimg_crc32) |v| {
+                if (v != h.orgi_crc32)
+                    return self.err.set("nimg_crc32=0x{x:0>8} disagrees with {s} (NIMG orgi_crc32=0x{x:0>8})", .{ v, filename, h.orgi_crc32 });
+            }
+            if (pc.devraw != null) nimg.writeStash(field, h);
+        } else if (pc.nimg_blocks != null or pc.nimg_crc32 != null) {
+            return self.err.set("nimg_blocks/nimg_crc32 require fstype=nimg (segment {d})", .{pc.idx});
+        }
 
         // stderr log — same hex carryover quirk as extract
         if (self.first_append) {
@@ -446,12 +573,20 @@ const CreateCtx = struct {
             self.pos.* += padding;
         }
 
-        const crc = try crcFile(self.alloc, self.err, self.io, sbin, ssize, pc.fsty, self.tag);
+        // always calculate the CRC; a cfg crc= is checked, not substituted
+        const crc = try crcFile(self.alloc, self.err, self.io, sbin, 0, ssize, pc.fsty, headerTag(self.header));
+        if (pc.crc) |want| {
+            if (want != crc)
+                return self.err.set("crc=0x{x:0>8} disagrees with computed CRC 0x{x:0>8} for {s}", .{ want, crc, filename });
+        }
         try common.eprint(self.io, " crc=0x{x:0>8}\n", .{crc});
-        ent.setCrc(self.header, if (pc.crcovw) pc.crc else crc);
+        ent.setCrc(self.header, crc);
 
         pc.include = 0;
-        pc.crcovw = false;
+        pc.crc = null;
+        pc.devraw = null;
+        pc.nimg_blocks = null;
+        pc.nimg_crc32 = null;
         self.first_append = false;
     }
 };
@@ -462,7 +597,6 @@ pub fn create(
     err: *Err,
     cfg_path: []const u8,
     out_bin: []const u8,
-    template_path: ?[]const u8,
 ) !void {
     const cwd = Io.Dir.cwd();
     const cfg_file = cwd.openFile(io, cfg_path, .{}) catch
@@ -475,18 +609,7 @@ pub fn create(
 
     const header = try alloc.alloc(u8, HEADER_SIZE);
     defer alloc.free(header);
-    if (template_path) |tp| {
-        // Start from the template's header (decoded) so vendor-reserved
-        // bytes survive; cfg fields are applied on top.
-        const tf = cwd.openFile(io, tp, .{}) catch
-            return err.set("Could not open input file {s}", .{tp});
-        defer tf.close(io);
-        const tn = try tf.readPositionalAll(io, header, 0);
-        if (tn != HEADER_SIZE) return err.set("Unexpected EOF from {s}", .{tp});
-        common.codec_swap(header); // stored encoded; work decoded
-    } else {
-        @memset(header, 0);
-    }
+    @memset(header, 0);
 
     const out_file = cwd.createFile(io, out_bin, .{}) catch
         return err.set("Could not open output file {s}", .{out_bin});
@@ -505,12 +628,10 @@ pub fn create(
         .io = io,
         .err = err,
         .header = header,
-        .tag = headerTag(header),
         .parent = std.fs.path.dirname(cfg_path),
         .out_bin = out_bin,
         .ow = ow,
         .pos = &pos,
-        .template_mode = template_path != null,
     };
 
     var op_header = true;
@@ -534,6 +655,16 @@ pub fn create(
                 setHeaderTag(header, line[4..]);
             } else if (std.mem.startsWith(u8, line, "ver=")) {
                 setHeaderVer(header, common.strtoul_u32(line[4..]));
+            } else if (std.mem.startsWith(u8, line, "reserved=")) {
+                // optional: vendor-reserved header bytes 12..64
+                var r: [52]u8 = undefined;
+                try parseHexInto(err, line["reserved=".len..], &r, "reserved");
+                @memcpy(header[12..64], &r);
+            } else if (slotKey(line)) |sidx| {
+                // optional: raw bytes of an unused (size==0) package slot
+                var r: [PKG_SIZE]u8 = undefined;
+                try parseHexInto(err, line[7..], &r, "slot");
+                @memcpy(header[64 + (sidx - 1) * PKG_SIZE .. 64 + sidx * PKG_SIZE], &r);
             } else {
                 return err.set("Unrecognised header configuration at {s}:{d}: {s}", .{ cfg_path, lnum, line });
             }
@@ -550,12 +681,23 @@ pub fn create(
                 pc.ver = common.strtoul_u32(line[4..]);
             } else if (std.mem.startsWith(u8, line, "dev=")) {
                 pc.dev = line[4..];
+            } else if (std.mem.startsWith(u8, line, "devraw=")) {
+                // optional: exact 44-byte dev field
+                var r: [44]u8 = undefined;
+                try parseHexInto(err, line["devraw=".len..], &r, "devraw");
+                pc.devraw = r;
+            } else if (std.mem.startsWith(u8, line, "nimg_blocks=")) {
+                // optional: vendor stash pos_array_len (checked vs segment)
+                pc.nimg_blocks = common.strtoul_u32(line["nimg_blocks=".len..]);
+            } else if (std.mem.startsWith(u8, line, "nimg_crc32=")) {
+                // optional: vendor stash orgi_crc32 (checked vs segment)
+                pc.nimg_crc32 = common.strtoul_u32(line["nimg_crc32=".len..]);
             } else if (std.mem.startsWith(u8, line, "fstype=")) {
                 pc.fsty = fstypeParse(line[7..]) catch
                     return err.set("Unrecognised filesystem type: {s}", .{line[7..]});
             } else if (std.mem.startsWith(u8, line, "crc=")) {
+                // optional: CHECK value (not an override, unlike C++)
                 pc.crc = common.strtoul_u32(line[4..]);
-                pc.crcovw = true;
             } else {
                 return err.set("Unrecognised package configuration at {s}:{d}: {s}", .{ cfg_path, lnum, line });
             }
