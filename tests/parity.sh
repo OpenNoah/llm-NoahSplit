@@ -23,7 +23,8 @@
 #      decode verifies CRC by default, --no-verify skips it
 #   8. np1501 package (optional, $FW2): extract verifies the LEB-aware
 #      ubirefimg CRCs; extract+create round-trips byte-identically
-#      (contiguous segment layout, no 512-byte padding)
+#      (contiguous segment layout, no 512-byte padding); `ubifs` tool
+#      info+extract smoke on the 1-file Settings volume
 set -euo pipefail
 
 FW=${1:-$HOME/qemu-virt/np6800p/upgrade-1.0.9.bin}
@@ -222,7 +223,18 @@ if [ -f "$FW2" ]; then
         tail -3 "$WORK/np1501/extract.log" "$WORK/np1501/create.log" 2>/dev/null || true
         cmp "$WORK/np1501/repacked.bin" "$FW2" 2>&1 | head -2 || true
     fi
-    rm -f "$WORK/np1501/repacked.bin" "$WORK"/np1501/segment*.bin
+    if [ -f "$WORK/np1501/repacked.bin" ]; then rm -f "$WORK/np1501/repacked.bin"; fi
+    # ubifs tool smoke: info + extract of the 1-file Settings volume
+    if ( cd "$WORK/np1501" && "$ZIG_BIN/ubifs" info segment05.bin > info.log 2>&1 &&
+         "$ZIG_BIN/ubifs" extract segment05.bin x05 > extract-ubifs.log 2>&1 &&
+         [ "$(cat x05/.version 2>/dev/null)" = "V1.0.11_20071109" ] ); then
+        ok "np1501: ubifs info+extract (Settings .version == V1.0.11_20071109)"
+    else
+        bad "np1501: ubifs info/extract failed"
+        tail -3 "$WORK/np1501/info.log" "$WORK/np1501/extract-ubifs.log" 2>/dev/null || true
+    fi
+    rm -f "$WORK"/np1501/segment*.bin
+    rm -rf "$WORK/np1501/x05"
 else
     echo "SKIP: np1501 firmware not present ($FW2)"
 fi

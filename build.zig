@@ -59,6 +59,19 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe);
     }
 
+    // ubifs — UBIFS volume (ubirefimg) file extractor. Host-only, like nimg.
+    {
+        const exe = b.addExecutable(.{
+            .name = "ubifs",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ubifstool.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        b.installArtifact(exe);
+    }
+
     // Unit tests (crc32/codec/fstype primitives)
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

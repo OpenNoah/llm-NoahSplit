@@ -10,3 +10,4 @@ zig-out/
 **/__pycache__
 .DS_Store
 nimg
+ubifs

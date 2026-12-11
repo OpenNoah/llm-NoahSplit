@@ -20,14 +20,15 @@ zig build test     # unit tests
 make test          # unit tests + byte-parity suite (needs C++ reference binaries)
 ```
 
-`zig build` produces nine binaries in `zig-out/bin/`: `mkpkg`, `pkginfo`,
-`xor`, `conv`, `nimg` for the host, and the first four as `*.mipsel` —
-static musl, MIPS32 little-endian, targeting the Ingenic JZ4740/XBurst CPUs
-of the Noah devices (same CPU model as OpenNoah/bootrom; the vendor
-toolchain's "MIPS-I" ELF stamps are a kernel CPU-code bug — the cores are
-MIPS32, and the vendor kernel/libc demonstrably use MIPS-II+ atomics and
-FPU instructions). `nimg` is host-only (the devices flash NIMG containers
-directly; they never convert).
+`zig build` produces ten binaries in `zig-out/bin/`: `mkpkg`, `pkginfo`,
+`xor`, `conv`, `nimg`, `ubifs` for the host, and the first four as
+`*.mipsel` — static musl, MIPS32 little-endian, targeting the Ingenic
+JZ4740/XBurst CPUs of the Noah devices (same CPU model as
+OpenNoah/bootrom; the vendor toolchain's "MIPS-I" ELF stamps are a kernel
+CPU-code bug — the cores are MIPS32, and the vendor kernel/libc
+demonstrably use MIPS-II+ atomics and FPU instructions). `nimg` and
+`ubifs` are host-only (the devices flash containers directly; they never
+convert).
 
 ## Usage
 
@@ -46,6 +47,9 @@ directly; they never convert).
 ./nimg decode segment.nimg raw.img            # NIMG container -> raw image
 ./nimg encode raw.img segment.nimg            # raw image -> NIMG container
 ./nimg info segment.nimg                      # header + block summary
+./ubifs extract segment.bin DIR [--no-preserve]  # UBIFS volume -> file tree
+./ubifs unref segment.bin out.img [--tag=T]   # ubirefimg -> volume image
+./ubifs info segment.bin                      # container + SB + master dump
 ```
 
 ## Extended cfg (zig-only optional keys)
@@ -151,6 +155,13 @@ Everything below is verified against the real NP6800+ firmware
   ubifs volumes (`[u32 LEB index][504 KiB LEB]` chunks, only mapped LEBs
   stored). Extract verifies all LEB-aware CRCs; extract→create round-trips
   **byte-identically** (contiguous layout). See `../np1501/NOTES.md`.
+- **`ubifs` extraction** — validated against two independent oracles on
+  all five UBIFS volumes of the NP1501 package: `unref` is byte-identical
+  to OpenNoah `unubirefimg`, and `extract` matches `ubidump.py --preserve`
+  with **0 content/structure diffs** (dangling symlinks, loops and
+  mode-000 dirs included). Device nodes/ownership verified under sudo —
+  where the tool is *more* correct than ubidump, which misreads the
+  kernel's device-descriptor encoding. Full RE: `../np1501/RESEARCH.md`.
 
 ## Auxiliary scripts
 
