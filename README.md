@@ -67,6 +67,14 @@ All keys are optional: a C++-extracted cfg (no extended keys) creates with
 zero-filled reserved areas, byte-identical to the C++ tool's output. The
 C++ `mkpkg` rejects the extended keys (`Unrecognised ... configuration`).
 
+**Segment layout**: `--create` writes segments back-to-back (contiguous),
+which is what the vendor packages do — every entry offset equals the
+previous segment's end. The C++ tool instead pads each segment to a
+512-byte boundary ("align for mount"), which cannot reproduce vendor files
+whose segment sizes are not 512-multiples (e.g. np1501's ubirefimg
+volumes). NP6800+ sizes happen to all be 512-multiples, so both tools
+agree there (parity-tested).
+
 ## fstype names & NIMG
 
 `fstype=15` — the NP6800 NIMG container (vendor `ext3_qc`: a **sparse**
@@ -99,7 +107,14 @@ converts them to raw images for inspection/mounting/modification and back:
 Checksums (both are vendor CRC-32: reflected table, **init 0, no final
 xor** — *not* zlib's CRC-32):
 
-- package header `crc`: over the whole segment blob;
+- package header `crc`: over the whole segment blob — except for
+  fstype-specific variants, dispatched exactly like the C++ tool:
+  `ubifs` segments are **ubirefimg** containers (`[u32 logical LEB
+  index][LEB data]` chunks; only mapped LEBs stored) and their CRC chains
+  over the LEB data only (index fields excluded, all-FF LEBs excluded;
+  LEB size per tag — np1501/np1380/np2150: 504 KiB, np1300/np1500:
+  252 KiB); `nand` segments are page-aware (in-band page bytes per
+  page+OOB block, np1100 only);
 - NIMG `orgi_crc32`: over the stored blocks only.
 
 Verification matrix: `--extract` always verifies both (all segments, incl.
@@ -114,7 +129,7 @@ verifies by default. Format details and the reverse-engineering writeup:
 Everything below is verified against the real NP6800+ firmware
 (`upgrade-1.0.9.bin`, 3.4 GB; analysis notes in `../np6800p/`):
 
-- **C++ parity** — `tests/parity.sh`, 14 checks, all passing: extract and
+- **C++ parity** — `tests/parity.sh`, 15 checks, all passing: extract and
   repack byte-identical to the C++ tool's output, extended-cfg create
   reproduces the vendor `upgrade.bin` byte-for-byte, corrupted segments are
   rejected, the four `*.mipsel` binaries behave identically under
@@ -131,6 +146,11 @@ Everything below is verified against the real NP6800+ firmware
   used generation (mounted twice, clock unset at 1999-11-30,
   `s_free_blocks_count` 41604 → 40654) — full characterization:
   `../np6800p/NOTES.md` §5.
+- **Second package: NP1501** (`../np1501/upgrade_np1501_SM_1.4.0.bin`,
+  1.73 GB, tag `np1501`): NOR boot/kernel segments + seven **ubirefimg**
+  ubifs volumes (`[u32 LEB index][504 KiB LEB]` chunks, only mapped LEBs
+  stored). Extract verifies all LEB-aware CRCs; extract→create round-trips
+  **byte-identically** (contiguous layout). See `../np1501/NOTES.md`.
 
 ## Auxiliary scripts
 

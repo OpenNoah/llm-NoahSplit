@@ -21,6 +21,9 @@
 #      same image (semantic round-trip; container byte-identity with the
 #      vendor is NOT expected — vendor encoder quirk, RESEARCH.md §1.1);
 #      decode verifies CRC by default, --no-verify skips it
+#   8. np1501 package (optional, $FW2): extract verifies the LEB-aware
+#      ubirefimg CRCs; extract+create round-trips byte-identically
+#      (contiguous segment layout, no 512-byte padding)
 set -euo pipefail
 
 FW=${1:-$HOME/qemu-virt/np6800p/upgrade-1.0.9.bin}
@@ -201,6 +204,27 @@ if command -v qemu-mipsel >/dev/null 2>&1; then
     cmp -s "$WORK/conv-ref.bin" "$WORK/conv-mips.bin" && ok "mipsel conv: identical output" || bad "mipsel conv differs"
 else
     echo "SKIP: qemu-mipsel not available"
+fi
+
+# ---------------------------------------------------------------- np1501
+# Second real package (optional; skipped when the firmware is absent):
+# regression for the contiguous segment layout (no C++-style 512-byte
+# padding) and the LEB-aware ubirefimg CRC path.
+FW2=${FW2:-$HOME/qemu-virt/np1501/upgrade_np1501_SM_1.4.0.bin}
+if [ -f "$FW2" ]; then
+    mkdir -p "$WORK/np1501"
+    if ( cd "$WORK/np1501" && "$ZIG_BIN/mkpkg" --extract "$FW2" pkg.cfg 2> extract.log ) &&
+       ( cd "$WORK/np1501" && "$ZIG_BIN/mkpkg" --create pkg.cfg repacked.bin 2> create.log ) &&
+       cmp -s "$WORK/np1501/repacked.bin" "$FW2"; then
+        ok "np1501: extract+create byte-identical (contiguous layout, ubifs LEB CRC)"
+    else
+        bad "np1501: extract/create/repack failed"
+        tail -3 "$WORK/np1501/extract.log" "$WORK/np1501/create.log" 2>/dev/null || true
+        cmp "$WORK/np1501/repacked.bin" "$FW2" 2>&1 | head -2 || true
+    fi
+    rm -f "$WORK/np1501/repacked.bin" "$WORK"/np1501/segment*.bin
+else
+    echo "SKIP: np1501 firmware not present ($FW2)"
 fi
 
 echo

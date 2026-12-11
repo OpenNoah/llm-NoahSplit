@@ -266,3 +266,100 @@ test "nimg: encode block_len validation + empty input" {
     try nimg.encode(alloc, &err, io, f, f, 32768);
     try std.testing.expectEqual(nimg.data_offset, try f.length(io));
 }
+
+test "create: contiguous layout + ubifs LEB-aware CRC (np1501 style)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var err: common.Err = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // create() works on paths relative to the cwd; the tmpDir lives at
+    // <cwd>/.zig-cache/tmp/<sub_path>
+    var dirbuf: [64]u8 = undefined;
+    const reldir = std.fmt.bufPrint(&dirbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]}) catch unreachable;
+
+    const leb: usize = 504 * 1024; // tag np1501 -> 504 KiB LEB
+
+    // segment 1: fstype nor, 1000 bytes — NOT a multiple of 512, so the C++
+    // copy(..., 512) would pad it; the vendor layout stays contiguous
+    const segA = try alloc.alloc(u8, 1000);
+    defer alloc.free(segA);
+    @memset(segA, 0x5a);
+
+    // segment 2: fstype ubifs in ubirefimg form: [u32 skips][LEB] x2 —
+    // first LEB data (0x41), second LEB unmapped (all 0xff -> CRC-excluded)
+    const segB = try alloc.alloc(u8, 2 * (4 + leb));
+    defer alloc.free(segB);
+    std.mem.writeInt(u32, segB[0..4], 0, .little);
+    @memset(segB[4 .. 4 + leb], 0x41);
+    std.mem.writeInt(u32, segB[4 + leb ..][0..4], 0, .little);
+    @memset(segB[8 + leb ..], 0xff);
+
+    var fa = try tmp.dir.createFile(io, "segA.bin", .{ .read = true });
+    defer fa.close(io);
+    try fa.writePositionalAll(io, segA, 0);
+    var fb = try tmp.dir.createFile(io, "segB.bin", .{ .read = true });
+    defer fb.close(io);
+    try fb.writePositionalAll(io, segB, 0);
+
+    const cfg =
+        "[header]\n" ++
+        "tag=np1501\n" ++
+        "ver=0x00000001\n" ++
+        "[pkg]\n" ++
+        "idx=1\n" ++
+        "include=1\n" ++
+        "file=segA.bin\n" ++
+        "ver=0x00000001\n" ++
+        "dev=0\n" ++
+        "fstype=nor\n" ++
+        "[pkg]\n" ++
+        "idx=2\n" ++
+        "include=1\n" ++
+        "file=segB.bin\n" ++
+        "ver=0x00000001\n" ++
+        "dev=/dev/ubi0_0\n" ++
+        "fstype=ubifs\n";
+    var fc = try tmp.dir.createFile(io, "pkg.cfg", .{ .read = true });
+    defer fc.close(io);
+    try fc.writePositionalAll(io, cfg, 0);
+
+    var cfgbuf: [128]u8 = undefined;
+    const cfg_rel = std.fmt.bufPrint(&cfgbuf, "{s}/pkg.cfg", .{reldir}) catch unreachable;
+    var outbuf: [128]u8 = undefined;
+    const out_rel = std.fmt.bufPrint(&outbuf, "{s}/out.bin", .{reldir}) catch unreachable;
+
+    try np1000.create(alloc, io, &err, cfg_rel, out_rel);
+
+    const of = try tmp.dir.openFile(io, "out.bin", .{});
+    defer of.close(io);
+    // exact size: header + segments back-to-back, NO 512-alignment padding
+    try std.testing.expectEqual(@as(u64, 2048 + 1000 + 2 * (4 + leb)), try of.length(io));
+
+    var hb: [2048]u8 = undefined;
+    _ = try of.readPositionalAll(io, &hb, 0);
+    common.codec_swap(&hb); // create() rewrites the header encrypted
+
+    const e1 = hb[64..128];
+    const e2 = hb[128..192];
+    const u32v = struct {
+        fn get(b: []const u8, o: usize) u32 {
+            return std.mem.readInt(u32, b[o..][0..4], .little);
+        }
+    }.get;
+
+    // entry 1 (nor @ slot 1): size, offset 2048, fstype 7, plain CRC
+    try std.testing.expectEqual(@as(u32, 1000), u32v(e1, 0));
+    try std.testing.expectEqual(@as(u32, 2048), u32v(e1, 4));
+    try std.testing.expectEqual(@as(u32, 7), u32v(e1, 12));
+    try std.testing.expectEqual(common.np_crc32(0, segA), u32v(e1, 16));
+
+    // entry 2 (ubifs @ slot 2): CONTIGUOUS offset (2048+1000, not 512-padded
+    // 3584), fstype 8, LEB-aware CRC over the data LEB only
+    const bsize: u32 = @intCast(2 * (4 + leb));
+    try std.testing.expectEqual(bsize, u32v(e2, 0));
+    try std.testing.expectEqual(@as(u32, 3048), u32v(e2, 4));
+    try std.testing.expectEqual(@as(u32, 8), u32v(e2, 12));
+    try std.testing.expectEqual(common.np_crc32(0, segB[4 .. 4 + leb]), u32v(e2, 16));
+}

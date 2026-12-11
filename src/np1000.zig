@@ -552,8 +552,13 @@ const CreateCtx = struct {
             try common.eprint(self.io, "if={s} of={s} seek={x} size={x}", .{ filename, self.out_bin, self.pos.*, ssize });
         }
 
-        // copy ssize bytes with 512-byte alignment padding
-        const zeroes = std.mem.zeroes([512]u8);
+        // copy ssize bytes — contiguous, no padding. The vendor packages lay
+        // segments back-to-back (every entry offset == previous end exactly,
+        // last end == file size), and the C++ copy(..., 512) "align for
+        // mount" padding broke byte-identity for any package with segment
+        // sizes that are not multiples of 512 (e.g. np1501, whose ubifs
+        // segments are 4+504KiB ubirefimg chunks). Device-side reading is
+        // offset-driven from the header entry, so contiguity is safe.
         const chunk = try self.alloc.alloc(u8, 4 * 1024 * 1024);
         defer self.alloc.free(chunk);
         var remaining: u64 = ssize;
@@ -566,11 +571,6 @@ const CreateCtx = struct {
             remaining -= n;
             cpos += n;
             self.pos.* += n;
-        }
-        const padding: usize = @intCast((512 - (@as(u64, ssize) % 512)) % 512);
-        if (padding > 0) {
-            try self.ow.writeAll(zeroes[0..padding]);
-            self.pos.* += padding;
         }
 
         // always calculate the CRC; a cfg crc= is checked, not substituted
