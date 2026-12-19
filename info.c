@@ -89,7 +89,7 @@ void info(const char *in)
 	codec(&h, sizeof(h));
 
 	// Write segment configuration
-	bzero(strbuf, sizeof(strbuf));
+	memset(strbuf, 0, sizeof(strbuf));
 	strncpy(strbuf, h.tag, sizeof(h.tag));
 	printf("%s\t0x%08x\n", strbuf, h.ver);
 
@@ -98,7 +98,7 @@ void info(const char *in)
 		if (!s->size)
 			continue;
 
-		bzero(strbuf, sizeof(strbuf));
+		memset(strbuf, 0, sizeof(strbuf));
 		strncpy(strbuf, s->dev, sizeof(s->dev));
 		printf("%lu" "\t0x%08x" "\t%s", i, s->ver, strbuf);
 		printf("\t%s" "\t0x%08x" "\t0x%08x" "\t0x%08x\n",

@@ -4,6 +4,7 @@ pkginfo*.mipsel
 upgrade*.bin
 xor
 conv
+*.exe
 .vscode*
 **/__pycache__
 .DS_Store

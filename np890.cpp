@@ -215,7 +215,7 @@ static void copy(std::ifstream &sin, const std::string &out, const std::string &
 
 	unsigned long padding = (align - (size % align)) % align;
 	if (ext && padding) {
-		bzero(buf.data(), padding);
+		memset(buf.data(), 0, padding);
 		sout.write(reinterpret_cast<char *>(buf.data()), padding);
 	}
 }

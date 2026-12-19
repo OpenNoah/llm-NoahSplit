@@ -101,7 +101,7 @@ void copy(std::ofstream &out, std::ifstream &in, unsigned long size, unsigned lo
 		size -= s;
 	}
 	if (padding) {
-		bzero(buf.data(), padding);
+		memset(buf.data(), 0, padding);
 		out.write(reinterpret_cast<char *>(buf.data()), padding);
 	}
 }
