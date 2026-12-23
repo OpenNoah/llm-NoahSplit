@@ -12,6 +12,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const nimg = @import("nimg.zig");
+const ubifs = @import("ubifs.zig");
 
 const Io = std.Io;
 const Err = common.Err;
@@ -80,7 +81,8 @@ pub fn fstypeParse(str: []const u8) !u32 {
 }
 
 /// np1000.cpp tag_ubifs_leb_size() — the throw is commented out upstream:
-/// unknown tags default to 252 KiB.
+/// unknown tags default to 252 KiB. Packages use it only for a volume that is
+/// no UBIFS and has none before it, see ubifsLebSize().
 pub fn tagUbifsLebSize(tag: []const u8) u64 {
     if (std.mem.eql(u8, tag, "np1300") or std.mem.eql(u8, tag, "np1500")) return 252 * 1024;
     if (std.mem.eql(u8, tag, "np1501") or std.mem.eql(u8, tag, "np1380") or std.mem.eql(u8, tag, "np2150") or std.mem.eql(u8, tag, "np5000")) return 504 * 1024;
@@ -187,6 +189,7 @@ pub fn crcFile(
     size: u64,
     fsty: u32,
     tag: []const u8,
+    leb: u64, // LEB size, for ubifs only
 ) anyerror!u32 {
     const block4m: usize = 4 * 1024 * 1024;
     const buf = try alloc.alloc(u8, block4m);
@@ -197,7 +200,6 @@ pub fn crcFile(
     var pos = base;
     switch (fsty) {
         FsUbifs => {
-            const leb = tagUbifsLebSize(tag);
             const block = leb + 4;
             while (remaining >= 4) {
                 const s: usize = @intCast(@min(block, remaining));
@@ -239,6 +241,18 @@ pub fn crcFile(
     return crc;
 }
 
+/// LEB size from the UBIFS superblock at the start of a ubirefimg segment, null
+/// if there is none (the FAT user disk) or it does not fit the segment. The user
+/// disk has the LEB size of the volumes before it: they share one UBI device.
+fn ubifsLebSize(io: Io, file: Io.File, base: u64, size: u64) !?u64 {
+    var b: [44]u8 = undefined; // LEB number, then the superblock node
+    if (size < b.len or try file.readPositionalAll(io, &b, base) != b.len) return null;
+    if (std.mem.readInt(u32, b[4..8], .little) != ubifs.node_magic or b[4 + 20] != ubifs.nt_sb) return null;
+    const leb = std.mem.readInt(u32, b[4 + 36 ..][0..4], .little);
+    if (leb < 15 * 1024 or leb > 2 * 1024 * 1024 or size % (@as(u64, leb) + 4) != 0) return null;
+    return leb;
+}
+
 /// Is `want` the CRC of the segment's page data without the OOB areas?
 /// False if the page size of the tag is unknown or the size is not whole pages.
 fn pageDataCrcIs(
@@ -253,7 +267,7 @@ fn pageDataCrcIs(
     var unknown: Err = .{};
     const t = tagNandSize(&unknown, tag) catch return false;
     if (size % (t.page + t.oob) != 0) return false;
-    return try crcFile(alloc, err, io, file, 0, size, FsNand, tag) == want;
+    return try crcFile(alloc, err, io, file, 0, size, FsNand, tag, 0) == want;
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +341,7 @@ pub fn extract(
 
     var i: usize = 1;
     var first = true;
+    var leb = tagUbifsLebSize(tag); // until a segment tells
     while (i <= PKG_COUNT) : (i += 1) {
         const e = PkgEntry{ .i = i };
         const esize = e.size(header);
@@ -419,7 +434,8 @@ pub fn extract(
             const vfile = cwd.openFile(io, seg_path, .{}) catch
                 return err.set("Could not open input file {s}", .{seg_path});
             defer vfile.close(io);
-            const vcrc = try crcFile(alloc, err, io, vfile, 0, esize, efs, tag);
+            if (efs == FsUbifs) leb = try ubifsLebSize(io, vfile, 0, esize) orelse leb;
+            const vcrc = try crcFile(alloc, err, io, vfile, 0, esize, efs, tag, leb);
             if (vcrc != ecrc) {
                 if (efs != FsYaffs or !try pageDataCrcIs(alloc, err, io, vfile, esize, tag, ecrc))
                     return err.set("Checksum mismatch!", .{});
@@ -522,6 +538,7 @@ const CreateCtx = struct {
     ow: *Io.Writer,
     pos: *u64,
     first_append: bool = true,
+    leb: ?u64 = null, // LEB size of the last UBIFS segment
 
     /// fappend(): flush the pending [pkg] config into header + data.
     fn fappend(self: *CreateCtx, pc: *PkgCfg) !void {
@@ -608,7 +625,9 @@ const CreateCtx = struct {
         if (!pc.crc_oob and pc.fsty != FsYaffs)
             return self.err.set("crc_oob=0 requires fstype=yaffs (segment {d})", .{pc.idx});
         const crc_type = if (pc.crc_oob) pc.fsty else FsNand;
-        const crc = try crcFile(self.alloc, self.err, self.io, sbin, 0, ssize, crc_type, headerTag(self.header));
+        const tag = headerTag(self.header);
+        if (pc.fsty == FsUbifs) self.leb = try ubifsLebSize(self.io, sbin, 0, ssize) orelse self.leb;
+        const crc = try crcFile(self.alloc, self.err, self.io, sbin, 0, ssize, crc_type, tag, self.leb orelse tagUbifsLebSize(tag));
         if (pc.crc) |want| {
             if (want != crc)
                 return self.err.set("crc=0x{x:0>8} disagrees with computed CRC 0x{x:0>8} for {s}", .{ want, crc, filename });

@@ -1036,3 +1036,53 @@ test "yaffs: CRC with and without the OOB areas, extract and create" {
         try std.testing.expectEqualSlices(u8, &pkg, again);
     }
 }
+
+test "ubifs: LEB size from the superblock, also for the volume after it" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var err: common.Err = .{};
+    const cwd = std.Io.Dir.cwd();
+    const stride = test_leb + 4;
+    const hs = np1000.HEADER_SIZE;
+
+    // two volumes of two LEBs: UBIFS, then something else (the user disk)
+    var pkg = try alloc.alloc(u8, hs + 4 * stride);
+    defer alloc.free(pkg);
+    for (pkg, 0..) |*b, i| b.* = @truncate(i * 5 + i / 256);
+    for (0..4) |n| putU32(pkg[hs + n * stride ..], 0, @intCast(n % 2));
+    buildSb(pkg[hs + 4 ..][0..4096], test_leb, 2, 512);
+    const h = pkg[0..hs];
+    @memset(h, 0);
+    np1000.setHeaderTag(h, "np9999"); // not in the table: 252 KiB
+    for (0..2) |v| {
+        const at = hs + v * 2 * stride;
+        const e = np1000.PkgEntry{ .i = 4 + v };
+        e.setSize(h, 2 * stride);
+        e.setOffset(h, @intCast(at));
+        e.setFstype(h, np1000.FsUbifs);
+        e.setCrc(h, common.np_crc32(common.np_crc32(0, pkg[at + 4 ..][0..test_leb]), pkg[at + stride + 4 ..][0..test_leb]));
+        e.setDev(h, "/dev/ubi0_0");
+    }
+    common.codec_swap(h);
+
+    const bin = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/in.bin", .{tmp.sub_path});
+    defer alloc.free(bin);
+    const cfg = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/pkg.cfg", .{tmp.sub_path});
+    defer alloc.free(cfg);
+    const out = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/out.bin", .{tmp.sub_path});
+    defer alloc.free(out);
+    try cwd.writeFile(io, .{ .sub_path = bin, .data = pkg });
+    try np1000.extract(alloc, io, &err, bin, cfg, true);
+    try np1000.create(alloc, io, &err, cfg, out);
+    const again = try cwd.readFileAlloc(io, out, alloc, .limited(1 << 20));
+    defer alloc.free(again);
+    try std.testing.expectEqualSlices(u8, pkg, again);
+
+    // damage in the second volume
+    pkg[hs + 3 * stride + 100] ^= 1;
+    try cwd.writeFile(io, .{ .sub_path = bin, .data = pkg });
+    try std.testing.expectError(error.Fail, np1000.extract(alloc, io, &err, bin, cfg, true));
+    try std.testing.expectEqualStrings("Checksum mismatch!", err.slice());
+}
