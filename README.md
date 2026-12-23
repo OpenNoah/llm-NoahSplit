@@ -66,6 +66,7 @@ hex/decimal keys, so `mkpkg --create` from that cfg reproduces the original
 | `nimg_blocks=` | `[pkg]` | NIMG `pos_array_len` (vendor stash at dev+26) — proper name from the device tool |
 | `nimg_crc32=` | `[pkg]` | NIMG `orgi_crc32` (vendor stash at dev+30) |
 | `crc=` | `[pkg]` | segment CRC — **checked** against the computed value on create (mismatch = error); the C++ tool instead *overrides* with it |
+| `crc_oob=0` | `[pkg]` | `yaffs` only: the segment CRC covers the page data without the OOB areas (NP1200 1.2.42). Written by `--extract` when that is the CRC that matches; `--info` does not check CRCs, so it never writes it |
 
 All keys are optional: a C++-extracted cfg (no extended keys) creates with
 zero-filled reserved areas, byte-identical to the C++ tool's output. The
@@ -118,7 +119,12 @@ xor** — *not* zlib's CRC-32):
   over the LEB data only (index fields excluded, all-FF LEBs excluded;
   LEB size per tag — np1501/np1380/np2150: 504 KiB, np1300/np1500:
   252 KiB); `nand` segments are page-aware (in-band page bytes per
-  page+OOB block, np1100 only);
+  page+OOB block, np1100 only); `yaffs` segments exist in both kinds —
+  NP1000 and NP1100 packages over the whole blob, NP1200 1.2.42 (also tag
+  `np1100`) over the page data only — so `--extract` accepts either and
+  notes the second as `crc_oob=0`. No header field tells them apart: the
+  rule is compiled into the updater in segment 3 of each package. A flipped OOB byte goes unnoticed there,
+  as for `nand`;
 - NIMG `orgi_crc32`: over the stored blocks only.
 
 Verification matrix: `--extract` always verifies both (all segments, incl.

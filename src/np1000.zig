@@ -163,6 +163,14 @@ pub const PkgEntry = struct {
 // CRC (np1000.cpp np_crc32* variants), dispatched by fstype exactly like
 // verify_crc32()/append(): ubifs -> LEB-aware, nand -> page-aware,
 // everything else (incl. FsNimg) -> plain CRC over the whole file.
+//
+// yaffs segments come in two kinds, and nothing in the header tells them apart:
+// the rule is compiled into the updater each package brings along (segment 3,
+// /usr/local/bin/upgrade in its initrd). NP1000's and NP1100's checksums whole
+// segments; NP1200's checksums the page data of yaffs and nand segments. Both
+// NP1100 and NP1200 have the tag np1100, the updater compares only that.
+// extract() accepts both and notes the second kind as "crc_oob=0" in the cfg,
+// for create().
 // ---------------------------------------------------------------------------
 
 fn isUnmapBlock(buf: []const u8) bool {
@@ -229,6 +237,23 @@ pub fn crcFile(
         },
     }
     return crc;
+}
+
+/// Is `want` the CRC of the segment's page data without the OOB areas?
+/// False if the page size of the tag is unknown or the size is not whole pages.
+fn pageDataCrcIs(
+    alloc: std.mem.Allocator,
+    err: *Err,
+    io: Io,
+    file: Io.File,
+    size: u64,
+    tag: []const u8,
+    want: u32,
+) !bool {
+    var unknown: Err = .{};
+    const t = tagNandSize(&unknown, tag) catch return false;
+    if (size % (t.page + t.oob) != 0) return false;
+    return try crcFile(alloc, err, io, file, 0, size, FsNand, tag) == want;
 }
 
 // ---------------------------------------------------------------------------
@@ -395,7 +420,11 @@ pub fn extract(
                 return err.set("Could not open input file {s}", .{seg_path});
             defer vfile.close(io);
             const vcrc = try crcFile(alloc, err, io, vfile, 0, esize, efs, tag);
-            if (vcrc != ecrc) return err.set("Checksum mismatch!", .{});
+            if (vcrc != ecrc) {
+                if (efs != FsYaffs or !try pageDataCrcIs(alloc, err, io, vfile, esize, tag, ecrc))
+                    return err.set("Checksum mismatch!", .{});
+                try cw.print("crc_oob=0\n", .{});
+            }
         }
         // --info writes no segments and verifies no CRCs (fast metadata
         // dump, C++ parity)
@@ -464,6 +493,7 @@ fn slotKey(line: []const u8) ?usize {
 // unknown keys): reserved=/devraw= carry the vendor-reserved header bytes
 // for byte-identical repacks; nimg_blocks=/nimg_crc32= name the vendor NIMG
 // stash fields mkpkg uses (checked against the segment when present).
+// crc_oob=0 (yaffs only) leaves the OOB areas out of the computed CRC.
 // crc= semantics differ from C++: the computed CRC is always written; a
 // cfg crc= is CHECKED against it (mismatch = error), not substituted.
 // ---------------------------------------------------------------------------
@@ -479,6 +509,7 @@ const PkgCfg = struct {
     devraw: ?[44]u8 = null,
     nimg_blocks: ?u32 = null,
     nimg_crc32: ?u32 = null,
+    crc_oob: bool = true, // yaffs: does the CRC cover the OOB areas?
 };
 
 const CreateCtx = struct {
@@ -574,7 +605,10 @@ const CreateCtx = struct {
         }
 
         // always calculate the CRC; a cfg crc= is checked, not substituted
-        const crc = try crcFile(self.alloc, self.err, self.io, sbin, 0, ssize, pc.fsty, headerTag(self.header));
+        if (!pc.crc_oob and pc.fsty != FsYaffs)
+            return self.err.set("crc_oob=0 requires fstype=yaffs (segment {d})", .{pc.idx});
+        const crc_type = if (pc.crc_oob) pc.fsty else FsNand;
+        const crc = try crcFile(self.alloc, self.err, self.io, sbin, 0, ssize, crc_type, headerTag(self.header));
         if (pc.crc) |want| {
             if (want != crc)
                 return self.err.set("crc=0x{x:0>8} disagrees with computed CRC 0x{x:0>8} for {s}", .{ want, crc, filename });
@@ -587,6 +621,7 @@ const CreateCtx = struct {
         pc.devraw = null;
         pc.nimg_blocks = null;
         pc.nimg_crc32 = null;
+        pc.crc_oob = true;
         self.first_append = false;
     }
 };
@@ -692,6 +727,9 @@ pub fn create(
             } else if (std.mem.startsWith(u8, line, "nimg_crc32=")) {
                 // optional: vendor stash orgi_crc32 (checked vs segment)
                 pc.nimg_crc32 = common.strtoul_u32(line["nimg_crc32=".len..]);
+            } else if (std.mem.startsWith(u8, line, "crc_oob=")) {
+                // optional: 0 = the CRC covers the page data only (yaffs)
+                pc.crc_oob = common.strtoul_u32(line["crc_oob=".len..]) != 0;
             } else if (std.mem.startsWith(u8, line, "fstype=")) {
                 pc.fsty = fstypeParse(line[7..]) catch
                     return err.set("Unrecognised filesystem type: {s}", .{line[7..]});

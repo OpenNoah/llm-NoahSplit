@@ -970,3 +970,68 @@ test "ubifs: contOpenRefimgRaw (non-UBIFS volumes, tag-driven)" {
     // too-small LEB size rejected
     try std.testing.expectError(error.BadLebSize, ubifs.contOpenRefimgRaw(f, 3 * stride, io, alloc, 1024));
 }
+
+test "yaffs: CRC with and without the OOB areas, extract and create" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var err: common.Err = .{};
+    const page = 2048 + 64;
+    const cwd = std.Io.Dir.cwd();
+
+    var seg: [2 * page]u8 = undefined;
+    for (&seg, 0..) |*b, i| b.* = @truncate(i * 7 + i / 256);
+    const whole = common.np_crc32(0, &seg);
+    const data = common.np_crc32(common.np_crc32(0, seg[0..2048]), seg[page..][0..2048]);
+    try std.testing.expect(whole != data);
+
+    const bin = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/in.bin", .{tmp.sub_path});
+    defer alloc.free(bin);
+    const cfg = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/pkg.cfg", .{tmp.sub_path});
+    defer alloc.free(cfg);
+    const out = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/out.bin", .{tmp.sub_path});
+    defer alloc.free(out);
+
+    const Case = struct { tag: []const u8, crc: u32, flip: ?usize, good: bool, key: bool };
+    for ([_]Case{
+        .{ .tag = "np1100", .crc = whole, .flip = null, .good = true, .key = false },
+        .{ .tag = "np1100", .crc = data, .flip = null, .good = true, .key = true },
+        // damaged page data; damaged OOB, which only the whole CRC notices
+        .{ .tag = "np1100", .crc = whole, .flip = 5, .good = false, .key = false },
+        .{ .tag = "np1100", .crc = data, .flip = page + 5, .good = false, .key = false },
+        .{ .tag = "np1100", .crc = whole, .flip = 2050, .good = false, .key = false },
+        // page size not known for this tag
+        .{ .tag = "np1000", .crc = whole, .flip = null, .good = true, .key = false },
+        .{ .tag = "np1000", .crc = data, .flip = null, .good = false, .key = false },
+    }) |c| {
+        var pkg: [np1000.HEADER_SIZE + seg.len]u8 = undefined;
+        @memset(pkg[0..np1000.HEADER_SIZE], 0);
+        const h = pkg[0..np1000.HEADER_SIZE];
+        np1000.setHeaderTag(h, c.tag);
+        const e = np1000.PkgEntry{ .i = 5 };
+        e.setSize(h, seg.len);
+        e.setOffset(h, np1000.HEADER_SIZE);
+        e.setFstype(h, np1000.FsYaffs);
+        e.setCrc(h, c.crc);
+        e.setDev(h, "/dev/mtd4");
+        common.codec_swap(h);
+        @memcpy(pkg[np1000.HEADER_SIZE..], &seg);
+        if (c.flip) |o| pkg[np1000.HEADER_SIZE + o] ^= 1;
+        try cwd.writeFile(io, .{ .sub_path = bin, .data = &pkg });
+
+        if (!c.good) {
+            try std.testing.expectError(error.Fail, np1000.extract(alloc, io, &err, bin, cfg, true));
+            try std.testing.expectEqualStrings("Checksum mismatch!", err.slice());
+            continue;
+        }
+        try np1000.extract(alloc, io, &err, bin, cfg, true);
+        const text = try cwd.readFileAlloc(io, cfg, alloc, .limited(65536));
+        defer alloc.free(text);
+        try std.testing.expectEqual(c.key, std.mem.indexOf(u8, text, "\ncrc_oob=0\n") != null);
+        try np1000.create(alloc, io, &err, cfg, out);
+        const again = try cwd.readFileAlloc(io, out, alloc, .limited(65536));
+        defer alloc.free(again);
+        try std.testing.expectEqualSlices(u8, &pkg, again);
+    }
+}
