@@ -117,7 +117,7 @@ xor** — *not* zlib's CRC-32):
   `ubifs` segments are **ubirefimg** containers (`[u32 logical LEB
   index][LEB data]` chunks; only mapped LEBs stored) and their CRC chains
   over the LEB data only (index fields excluded, all-FF LEBs excluded;
-  LEB size per tag — np1501/np1380/np2150: 504 KiB, np1300/np1500:
+  LEB size per tag — np1501/np1380/np2150/np5000: 504 KiB, np1300/np1500:
   252 KiB); `nand` segments are page-aware (in-band page bytes per
   page+OOB block, np1100 only); `yaffs` segments exist in both kinds —
   NP1000 and NP1100 packages over the whole blob, NP1200 1.2.42 (also tag

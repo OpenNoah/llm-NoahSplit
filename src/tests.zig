@@ -77,6 +77,7 @@ test "strtoul base-0 semantics" {
 test "tag ubifs leb sizes" {
     try std.testing.expectEqual(@as(u64, 252 * 1024), np1000.tagUbifsLebSize("np1500"));
     try std.testing.expectEqual(@as(u64, 504 * 1024), np1000.tagUbifsLebSize("np1501"));
+    try std.testing.expectEqual(@as(u64, 504 * 1024), np1000.tagUbifsLebSize("np5000"));
     try std.testing.expectEqual(@as(u64, 252 * 1024), np1000.tagUbifsLebSize("np6800")); // default
 }
 

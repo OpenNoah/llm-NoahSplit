@@ -83,7 +83,7 @@ pub fn fstypeParse(str: []const u8) !u32 {
 /// unknown tags default to 252 KiB.
 pub fn tagUbifsLebSize(tag: []const u8) u64 {
     if (std.mem.eql(u8, tag, "np1300") or std.mem.eql(u8, tag, "np1500")) return 252 * 1024;
-    if (std.mem.eql(u8, tag, "np1501") or std.mem.eql(u8, tag, "np1380") or std.mem.eql(u8, tag, "np2150")) return 504 * 1024;
+    if (std.mem.eql(u8, tag, "np1501") or std.mem.eql(u8, tag, "np1380") or std.mem.eql(u8, tag, "np2150") or std.mem.eql(u8, tag, "np5000")) return 504 * 1024;
     return 252 * 1024;
 }
 
