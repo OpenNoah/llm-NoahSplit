@@ -156,7 +156,7 @@ Everything below is verified against the real NP6800+ firmware
   used generation (mounted twice, clock unset at 1999-11-30,
   `s_free_blocks_count` 41604 → 40654) — full characterization:
   `../np6800p/NOTES.md` §5.
-- **Second package: NP1501** (`../np1501/upgrade_np1501_SM_1.4.0.bin`,
+- **Second package: NP1501** (`upgrade_np1501_SM_1.4.0.bin`,
   1.73 GB, tag `np1501`): NOR boot/kernel segments + seven **ubirefimg**
   ubifs volumes (`[u32 LEB index][504 KiB LEB]` chunks, only mapped LEBs
   stored). Extract verifies all LEB-aware CRCs; extract→create round-trips

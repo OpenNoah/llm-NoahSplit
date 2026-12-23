@@ -27,7 +27,7 @@
 #      info+extract smoke on the 1-file Settings volume
 set -euo pipefail
 
-FW=${1:-$HOME/qemu-virt/np6800p/upgrade-1.0.9.bin}
+FW=${1:-$HOME/noah-repo/assets/firmware/np6800p/upgrade-1.0.9.bin}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REF_DIR=${REF_DIR:-/tmp/ns-ref}
 ZIG_BIN=$ROOT/zig-out/bin
@@ -211,7 +211,7 @@ fi
 # Second real package (optional; skipped when the firmware is absent):
 # regression for the contiguous segment layout (no C++-style 512-byte
 # padding) and the LEB-aware ubirefimg CRC path.
-FW2=${FW2:-$HOME/qemu-virt/np1501/upgrade_np1501_SM_1.4.0.bin}
+FW2=${FW2:-$HOME/noah-repo/assets/firmware/np1501/upgrade_np1501_SM_1.4.0.bin}
 if [ -f "$FW2" ]; then
     mkdir -p "$WORK/np1501"
     if ( cd "$WORK/np1501" && "$ZIG_BIN/mkpkg" --extract "$FW2" pkg.cfg 2> extract.log ) &&
